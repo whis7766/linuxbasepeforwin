@@ -20,6 +20,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QTemporaryDir>
+#include <QThread>
 #include <cstdio>
 
 static int fails = 0;
@@ -262,7 +263,13 @@ static int runUefiLive()
     // 从 "added Boot000X-GUID  desc" 提取编号
     QString token = add.section(' ', 1, 1);           // Boot000X-GUID
     QString num = token.left(8).mid(4);               // 000X
-    QString list1 = bk::uefiList();
+    // efivarfs 新建 dentry 可能略有延迟，短重试读列表
+    QString list1;
+    for (int i = 0; i < 10; ++i) {
+        list1 = bk::uefiList();
+        if (list1.contains("lbpe-selftest-entry")) break;
+        QThread::msleep(100);
+    }
     check(list1.contains("lbpe-selftest-entry"), "添加后列表可见");
     QString del = bk::uefiDel(num);
     fprintf(stdout, "  del: %s\n", del.toUtf8().constData());
