@@ -286,6 +286,16 @@ static int runDiskExtra(const QString &dev)
 
 static int runBcdCreate(const QString &path)
 {
+    // bcdCreate 语义为"在已有 hive 上补骨架"，故先备一个底 hive（样本拷贝）。
+    if (!QFileInfo(path).exists()) {
+        const QString sample = QStringLiteral("/usr/share/lbpe/bcd-sample.hive");
+        if (QFileInfo(sample).exists()) {
+            QFile::copy(sample, path);
+        } else {
+            fprintf(stdout, "  [SKIP] 无 BCD 底 hive 样本，跳过创建用例\n");
+            return 0;
+        }
+    }
     QString c = bk::bcdCreate(path, QStringLiteral("LBPE SelfTest"), QStringLiteral("\\Windows"));
     fprintf(stdout, "  create: %s\n", c.left(200).toUtf8().constData());
     check(QFileInfo(path).size() > 0, "BCD 创建产出 hive");
@@ -328,7 +338,7 @@ static QString makeLoop(const QString &img, quint64 bytes)
 {
     QFile f(img);
     if (!f.open(QIODevice::ReadWrite)) return QString();
-    f.resize(bytes);
+    if (bytes > 0) f.resize(bytes);   // bytes=0 表示沿用镜像现有大小（不可截断样本）
     f.close();
     QString dev;
     QString r = bk::fsAttachLoop(img, &dev);
