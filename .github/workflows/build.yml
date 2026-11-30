@@ -8,6 +8,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Release 步骤需要写 contents（创建 release + 上传资产 + 生成 notes）
+permissions:
+  contents: write
+
 env:
   BUILDROOT_VERSION: "2025.02"
   # CMake 4.x on the runner rejects old cmake_minimum_required; allow legacy.
