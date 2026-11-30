@@ -4,6 +4,22 @@
 
 case "$1" in
   start)
+    # 真机启动自检：内核 cmdline 带 lbpe.selftest=<mode> 时，跑自检并把结果打到串口，然后关机。
+    # CI 用 QEMU -append 触发，串口日志断言 0 failure。
+    ST=$(sed -n 's/.*lbpe\.selftest=\([A-Za-z0-9_]*\).*/\1/p' /proc/cmdline)
+    if [ -n "$ST" ] && [ -x /usr/bin/lbpe-selftest ]; then
+      mount -t sysfs sysfs /sys 2>/dev/null || true
+      mkdir -p /sys/firmware/efi/efivars 2>/dev/null || true
+      mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null || true
+      mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+      export QT_QPA_FONTDIR=/usr/share/fonts XDG_RUNTIME_DIR=/tmp
+      echo "=== LBPE SELFTEST mode=$ST ===" > /dev/console
+      /usr/bin/lbpe-selftest "$ST" > /dev/console 2>&1
+      echo "=== LBPE SELFTEST done rc=$? ===" > /dev/console
+      sync
+      poweroff -f
+    fi
+
     export QT_QPA_PLATFORM=linuxfb
     export QT_ENABLE_HIGHDPI_SCALING=1
     export QT_QPA_FONTDIR=/usr/share/fonts

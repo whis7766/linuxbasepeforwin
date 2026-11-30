@@ -34,3 +34,17 @@ devtmpfs /dev     devtmpfs defaults      0 0
 tmpfs    /tmp     tmpfs    mode=1777     0 0
 efivarfs /sys/firmware/efi/efivars efivarfs defaults 0 0
 EOF
+
+# 真机自检样本（best-effort，缺工具不阻断构建）：
+#  - NTFS 镜像：供 ISO 内 ntfs3 挂载/属性/ACL 自检（内核 6.12 自带 ntfs3）
+#  - BCD hive：供 ISO 内 BCD 读写自检
+SAMPLE_DIR="${TARGET_DIR}/usr/share/lbpe"
+mkdir -p "${SAMPLE_DIR}"
+if command -v mkntfs >/dev/null 2>&1; then
+    truncate -s 16M "${SAMPLE_DIR}/ntfs-sample.img"
+    mkntfs -F -q -L LBPE "${SAMPLE_DIR}/ntfs-sample.img" >/dev/null 2>&1 || rm -f "${SAMPLE_DIR}/ntfs-sample.img"
+fi
+if command -v curl >/dev/null 2>&1; then
+    curl -fsSL -o "${SAMPLE_DIR}/bcd-sample.hive" \
+        https://raw.githubusercontent.com/ignore-me-lol/bcd-hive/main/b.hive 2>/dev/null || rm -f "${SAMPLE_DIR}/bcd-sample.hive"
+fi

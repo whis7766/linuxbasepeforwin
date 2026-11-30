@@ -239,10 +239,165 @@ static int runNtfs(const QString &dev, const QString &mnt)
     return 0;
 }
 
+// ---- 真机/实环境用例：真实 efivarfs 写入、磁盘零填/TRIM、BCD 创建、文件管理操作 ----
+static bool efivarfsPresent()
+{
+    return QDir(QStringLiteral("/sys/firmware/efi/efivars")).exists();
+}
+
+static int runUefiLive()
+{
+    if (!efivarfsPresent()) {
+        fprintf(stdout, "  [SKIP] 无 efivarfs（非 UEFI 启动），跳过真实写入用例\n");
+        return 0;
+    }
+    QString list0 = bk::uefiList();
+    fprintf(stdout, "  现有启动项:\n%s", list0.left(600).toUtf8().constData());
+
+    // 添加一条测试启动项 → 列表可见 → 删除 → 列表消失（真实写 efivarfs）
+    QString add = bk::uefiAdd(QStringLiteral("lbpe-selftest-entry"), QStringLiteral("01041400"));
+    fprintf(stdout, "  add: %s\n", add.toUtf8().constData());
+    check(add.startsWith("added"), "UEFI 真实添加启动项: " + add);
+    if (!add.startsWith("added")) return 0;
+    // 从 "added Boot000X-GUID  desc" 提取编号
+    QString token = add.section(' ', 1, 1);           // Boot000X-GUID
+    QString num = token.left(8).mid(4);               // 000X
+    QString list1 = bk::uefiList();
+    check(list1.contains("lbpe-selftest-entry"), "添加后列表可见");
+    QString del = bk::uefiDel(num);
+    fprintf(stdout, "  del: %s\n", del.toUtf8().constData());
+    check(del.startsWith("deleted"), "UEFI 真实删除启动项: " + del);
+    QString list2 = bk::uefiList();
+    check(!list2.contains("lbpe-selftest-entry"), "删除后列表消失");
+    return 0;
+}
+
+static int runDiskExtra(const QString &dev)
+{
+    QString z = bk::diskZero(dev);
+    fprintf(stdout, "  zero: %s\n", z.toUtf8().constData());
+    check(z.contains("OK"), "磁盘零填 BLKZEROOUT: " + z);
+    QString t = bk::diskTrim(dev);
+    fprintf(stdout, "  trim: %s\n", t.toUtf8().constData());
+    // loop 设备可能不支持 discard，允许明确报错但不允许崩溃；支持时必须 OK
+    check(t.contains("OK") || t.contains("BLKDISCARD"), "磁盘 TRIM BLKDISCARD: " + t);
+    return 0;
+}
+
+static int runBcdCreate(const QString &path)
+{
+    QString c = bk::bcdCreate(path, QStringLiteral("LBPE SelfTest"), QStringLiteral("\\Windows"));
+    fprintf(stdout, "  create: %s\n", c.left(200).toUtf8().constData());
+    check(QFileInfo(path).size() > 0, "BCD 创建产出 hive");
+    QStringList objs = bk::bcdObjectGuids(path);
+    check(!objs.isEmpty(), QString("新建 BCD 枚举对象 %1 个").arg(objs.size()));
+    if (!objs.isEmpty()) {
+        QString g = objs.first();
+        QStringList ids = bk::bcdElementIds(path, g);
+        check(!ids.isEmpty(), "新建 BCD 对象含元素");
+        if (!ids.isEmpty()) {
+            QString w = bk::bcdSetElement(path, g, ids.first(), 1, "created");
+            check(w.startsWith("element"), "新建 BCD 写元素: " + w);
+            QString r = bk::bcdGetElement(path, g, ids.first());
+            check(r.contains("created"), "新建 BCD 写后读回");
+        }
+    }
+    return 0;
+}
+
+static int runFsOps(const QString &dir)
+{
+    QDir().mkpath(dir);
+    QString f = dir + "/a.txt";
+    QFile w(f);
+    check(w.open(QIODevice::WriteOnly), "文件管理: 新建文件");
+    w.write("fsops");
+    w.close();
+    check(QFile::rename(f, dir + "/b.txt"), "文件管理: 改名");
+    QDir().mkpath(dir + "/sub");
+    check(QDir(dir + "/sub").exists(), "文件管理: 新建目录");
+    QFile g(dir + "/b.txt");
+    check(g.open(QIODevice::ReadOnly) && g.readAll() == "fsops", "文件管理: 读回");
+    g.close();
+    check(QFile::remove(dir + "/b.txt"), "文件管理: 删除文件");
+    check(QDir(dir + "/sub").removeRecursively(), "文件管理: 删除目录");
+    return 0;
+}
+
+static QString makeLoop(const QString &img, quint64 bytes)
+{
+    QFile f(img);
+    if (!f.open(QIODevice::ReadWrite)) return QString();
+    f.resize(bytes);
+    f.close();
+    QString dev;
+    QString r = bk::fsAttachLoop(img, &dev);
+    if (dev.isEmpty()) {
+        fprintf(stdout, "  [SKIP] loop 附着失败: %s\n", r.toUtf8().constData());
+        return QString();
+    }
+    return dev;
+}
+
+static int runAll()
+{
+    const QString work = QStringLiteral("/tmp/lbpe-all");
+    QDir().mkpath(work);
+    fprintf(stdout, "== ALL begin ==\n");
+
+    fprintf(stdout, "-- wim --\n");   runWim(work + "/wim");
+    fprintf(stdout, "-- fsops --\n"); runFsOps(work + "/fs");
+    fprintf(stdout, "-- bcdcreate --\n"); runBcdCreate(work + "/created.hive");
+
+    const QString bcdSample = QStringLiteral("/usr/share/lbpe/bcd-sample.hive");
+    if (QFileInfo(bcdSample).exists()) {
+        QString copy = work + "/bcd-work.hive";
+        QFile::copy(bcdSample, copy);
+        fprintf(stdout, "-- bcd(sample) --\n"); runBcd(copy);
+    }
+
+    fprintf(stdout, "-- gpt+diskextra --\n");
+    QString gdev = makeLoop(work + "/gpt.img", 64ull * 1024 * 1024);
+    if (!gdev.isEmpty()) {
+        runGpt(gdev);
+        runDiskExtra(gdev);
+        bk::fsDetachLoop(gdev);
+    }
+
+    const QString ntfsSample = QStringLiteral("/usr/share/lbpe/ntfs-sample.img");
+    if (QFileInfo(ntfsSample).exists()) {
+        fprintf(stdout, "-- ntfs(sample) --\n");
+        QString ndev = makeLoop(ntfsSample, 0);
+        if (!ndev.isEmpty()) {
+            runNtfs(ndev, work + "/ntfsmnt");
+            bk::fsDetachLoop(ndev);
+        }
+        fprintf(stdout, "-- bde(clean-fail) --\n"); runBde(ntfsSample);
+    } else {
+        fprintf(stdout, "  [SKIP] 无 NTFS 样本\n");
+    }
+
+    fprintf(stdout, "-- uefi parse --\n"); runUefi();
+    fprintf(stdout, "-- uefi live --\n"); runUefiLive();
+    // GUI 渲染另由宿主 offscreen 自检与 PVE 实机 linuxfb 截图覆盖；串口自检不依赖 offscreen 插件。
+
+    fprintf(stdout, "== ALL: %d failure(s) ==\n", fails);
+    return fails == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     const QString mode = argc > 1 ? argv[1] : QString();
     const int argcAll = argc;
+    if (mode == "all") {
+        int r = runAll();
+        return r;
+    }
+    if (mode == "uefilive") {
+        runUefiLive();
+        fprintf(stdout, "== %s: %d failure(s) ==\n", mode.toUtf8().constData(), fails);
+        return fails == 0 ? 0 : 1;
+    }
     if (mode == "gui" || mode == "uefi") {
         int r = mode == "gui" ? runGui(argcAll > 2 ? QString::fromLocal8Bit(argv[2]) : QStringLiteral("/tmp/lbpe-shots")) : runUefi();
         fprintf(stdout, "== %s: %d failure(s) ==\n", mode.toUtf8().constData(), fails);
@@ -260,6 +415,9 @@ int main(int argc, char **argv)
     else if (mode == "gpt") rc = runGpt(arg);
     else if (mode == "ntfs") rc = runNtfs(arg, argcFull > 3 ? argv[3] : QStringLiteral("/tmp/ntfsmnt"));
     else if (mode == "bde") rc = runBde(arg);
+    else if (mode == "diskextra") rc = runDiskExtra(arg);
+    else if (mode == "bcdcreate") rc = runBcdCreate(arg);
+    else if (mode == "fsops") rc = runFsOps(arg);
     fprintf(stdout, "== %s: %d failure(s) ==\n", argv[1], fails);
     return fails == 0 ? (rc == 0 ? 0 : rc) : 1;
 }

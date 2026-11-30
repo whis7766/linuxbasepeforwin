@@ -115,7 +115,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential gcc g++ make patch gzip bzip2 tar cpio \
             python3 rsync wget file libncurses-dev bc unzip \
-            xorriso mtools dosfstools genisoimage \
+            xorriso mtools dosfstools genisoimage ntfs-3g \
             grub-common grub-pc-bin grub-efi-amd64-bin
 
       - name: Cache Buildroot downloads
@@ -201,7 +201,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential gcc g++ make patch gzip bzip2 tar cpio \
             python3 rsync wget file libncurses-dev bc unzip \
-            xorriso mtools dosfstools genisoimage \
+            xorriso mtools dosfstools genisoimage ntfs-3g \
             grub-common grub-pc-bin grub-efi-amd64-bin
 
       - name: Cache Buildroot downloads
@@ -272,7 +272,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential gcc g++ make patch gzip bzip2 tar cpio \
             python3 rsync wget file libncurses-dev bc unzip \
-            xorriso mtools dosfstools genisoimage \
+            xorriso mtools dosfstools genisoimage ntfs-3g \
             grub-common grub-pc-bin grub-efi-amd64-bin
 
       - name: Cache Buildroot downloads
@@ -343,3 +343,59 @@ jobs:
         with:
           files: artifacts/*
           generate_release_notes: true
+
+  # 真机启动全功能自检：QEMU 直接引导 ISO 的内核+initrd，串口跑 lbpe-selftest all。
+  # bios=SeaBIOS（efivarfs 缺席→UEFI 写入用例 SKIP）；uefi=OVMF（真实 efivarfs 读写）。
+  qemu-selftest:
+    needs: final
+    strategy:
+      fail-fast: false
+      matrix:
+        firmware: [bios, uefi]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU + OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf xorriso
+      - name: Download ISO
+        uses: actions/download-artifact@v4
+        with:
+          name: linuxbasepe-images
+          path: iso
+      - name: Extract kernel + initrd from ISO
+        run: |
+          ISO=$(ls iso/*.iso | head -1)
+          mkdir -p boot
+          xorriso -osirrox on -indev "$ISO" \
+            -extract /boot/bzImage boot/bzImage \
+            -extract /boot/rootfs.cpio.gz boot/rootfs.cpio.gz
+          ls -la boot
+      - name: Boot selftest over serial
+        run: |
+          EXTRA=""
+          if [ "${{ matrix.firmware }}" = "uefi" ]; then EXTRA="-bios /usr/share/ovmf/OVMF.fd"; fi
+          timeout 240 qemu-system-x86_64 -m 2048 -smp 2 -display none -no-reboot \
+            $EXTRA -kernel boot/bzImage -initrd boot/rootfs.cpio.gz \
+            -append "console=ttyS0,115200 lbpe.selftest=all" \
+            -serial file:serial-${{ matrix.firmware }}.log \
+            -cdrom "$(ls iso/*.iso | head -1)" || true
+          echo "---- serial (${{ matrix.firmware }}) ----"
+          cat serial-${{ matrix.firmware }}.log
+      - name: Assert zero failures
+        run: |
+          test -s serial-${{ matrix.firmware }}.log
+          grep -q "LBPE SELFTEST done" serial-${{ matrix.firmware }}.log
+          if grep -q "\[FAIL\]" serial-${{ matrix.firmware }}.log; then
+            echo "FAIL lines present"; exit 1
+          fi
+          grep -q "== ALL: 0 failure(s) ==" serial-${{ matrix.firmware }}.log
+      - name: Upload serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-serial-${{ matrix.firmware }}
+          path: serial-*.log
+          if-no-files-found: warn
