@@ -14,8 +14,13 @@ case "$1" in
       mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
       export QT_QPA_FONTDIR=/usr/share/fonts XDG_RUNTIME_DIR=/tmp
       echo "=== LBPE SELFTEST mode=$ST ===" > /dev/console
-      /usr/bin/lbpe-selftest "$ST" > /dev/console 2>&1
-      echo "=== LBPE SELFTEST done rc=$? ===" > /dev/console
+      echo "=== LBPE SELFTEST mode=$ST ===" > /dev/ttyS0
+      /usr/bin/lbpe-selftest "$ST" > /tmp/lbpe-st.log 2>&1
+      RC=$?
+      cat /tmp/lbpe-st.log > /dev/console
+      cat /tmp/lbpe-st.log > /dev/ttyS0
+      echo "=== LBPE SELFTEST done rc=$RC ===" > /dev/console
+      echo "=== LBPE SELFTEST done rc=$RC ===" > /dev/ttyS0
       sync
       poweroff -f
     fi

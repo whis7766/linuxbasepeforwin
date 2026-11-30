@@ -375,13 +375,21 @@ jobs:
           ls -la boot
       - name: Boot selftest over serial
         run: |
-          EXTRA=""
-          if [ "${{ matrix.firmware }}" = "uefi" ]; then EXTRA="-bios /usr/share/ovmf/OVMF.fd"; fi
-          timeout 240 qemu-system-x86_64 -m 2048 -smp 2 -display none -no-reboot \
-            $EXTRA -kernel boot/bzImage -initrd boot/rootfs.cpio.gz \
-            -append "console=ttyS0,115200 lbpe.selftest=all" \
-            -serial file:serial-${{ matrix.firmware }}.log \
-            -cdrom "$(ls iso/*.iso | head -1)" || true
+          ISO=$(ls iso/*.iso | head -1)
+          if [ "${{ matrix.firmware }}" = "uefi" ]; then
+            # OVMF 必须走正常 EFI 引导(grub->EFI stub)才有真实 efivarfs；
+            # -kernel/fw_cfg 直引会早 panic 且无 EFI runtime。用标志文件把 grub 默认切到自检项。
+            xorriso -indev "$ISO" -outdev boot/selftest.iso \
+              -map ci/selftest.flag /boot/selftest.flag -boot_image any replay
+            timeout 240 qemu-system-x86_64 -m 2048 -smp 2 -display none -no-reboot \
+              -bios /usr/share/ovmf/OVMF.fd -cdrom boot/selftest.iso \
+              -serial file:serial-uefi.log || true
+          else
+            timeout 240 qemu-system-x86_64 -m 2048 -smp 2 -display none -no-reboot \
+              -kernel boot/bzImage -initrd boot/rootfs.cpio.gz \
+              -append "console=ttyS0,115200 lbpe.selftest=all" \
+              -serial file:serial-bios.log -cdrom "$ISO" || true
+          fi
           echo "---- serial (${{ matrix.firmware }}) ----"
           cat serial-${{ matrix.firmware }}.log
       - name: Assert zero failures
