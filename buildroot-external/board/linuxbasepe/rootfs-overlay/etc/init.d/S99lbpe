@@ -22,6 +22,7 @@ case "$1" in
       echo "=== LBPE SELFTEST done rc=$RC ===" > /dev/console
       echo "=== LBPE SELFTEST done rc=$RC ===" > /dev/ttyS0
       sync
+      sleep 15   # 结果停留，便于实机/VNC 截图取证
       poweroff -f
     fi
 
