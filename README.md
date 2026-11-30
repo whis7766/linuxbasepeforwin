@@ -14,15 +14,18 @@ xattr、mount(2)、reboot(2) 以及底层库 C API（libwim、libhivex）直接�
 | 文件浏览 / 读取 | VFS syscall | ✅ 实测 |
 | NTFS 文件属性（存档/隐藏/系统/只读…） | `system.ntfs_attrib` xattr | ✅ 实测读写 |
 | NTFS 安全描述符 ACL | `system.ntfs_security` xattr（SECURITY_DESCRIPTOR_RELATIVE 十六进制） | ⚠️ 无独立 SD 的文件返回默认 SD 语义 |
-| WIM 捕获 / 应用 | libwim C API：`wimlib_add_image` + `wimlib_write` / `wimlib_extract_image` | ✅ 已修正输出 API，待复测 |
+| WIM 捕获 / 应用 | libwim C API：`wimlib_add_image` + `wimlib_write` / `wimlib_extract_image` | ✅ 实测（宿主+真机） |
 | 磁盘 / 分区枚举 | `/sys/block`，列出分区 | ✅ 实测 |
-| 分区创建（GPT，指定扇区） | 原生写保护性 MBR、主/备 GPT 头、条目与 CRC32 | ✅ 实现，待实测 |
-| NVMe sanitize / HDD 填零 / SSD TRIM | NVME_IOCTL_ADMIN_CMD、BLKZEROOUT、BLKDISCARD | ✅ 实现 |
-| BCD 读取 / 导出 / **元素编辑**（列对象、读/写/删元素） | libhivex 直接读写 hive | ✅ 实现，待实测 |
+| 分区创建（GPT，指定扇区） | 原生写保护性 MBR、主/备 GPT 头、条目与 CRC32 | ✅ 实测（loop+真机） |
+| NVMe sanitize / HDD 填零 / SSD TRIM | NVME_IOCTL_ADMIN_CMD、BLKZEROOUT、BLKDISCARD | ✅ 零填/TRIM 实测 |
+| BCD 读取 / 导出 / **元素编辑**（列对象、读/写/删元素） | libhivex 直接读写 hive | ✅ 实测（真实 hive） |
 | BCD 创建 | 在已有 hive 上补 Boot Manager / OS Loader 骨架 | ⚠️ best-effort，非完整 bcdboot |
-| UEFI 启动项 / 驱动项编辑 | efivarfs 写 `Boot####` / `Driver####` / `*Order` | ✅ 实现，未在 UEFI 环境实测 |
+| UEFI 启动项 / 驱动项编辑 | efivarfs 写 `Boot####` / `Driver####` / `*Order` | ✅ OVMF 真实 efivarfs 增删实测 |
 | 关机 / 重启 / 冷重启 | reboot(2)（LINUX_REBOOT_CMD_*） | ✅ 实现 |
 | ReFS | — | ⬜ 预留（暂无完整 Linux 读写驱动） |
+
+测试覆盖与复现见 [docs/TESTING.md](docs/TESTING.md)：宿主 devtest + QEMU(OVMF/SeaBIOS) 真机串口
+自检矩阵 + PVE 实机截图（`pve-shots-new/`）。
 
 全局 HighDPI 适配：优先读 EDID 物理尺寸按 `PPI/96` 计算缩放，无 EDID 时按 framebuffer 宽度
 （≥3840→2.0、≥2560→1.5），范围 1.0–3.0，基准字号 14pt，保证 2K/4K 与高 PPI 笔电文字不缩小。
