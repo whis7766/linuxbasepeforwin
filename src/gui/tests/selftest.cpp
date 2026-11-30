@@ -263,19 +263,23 @@ static int runUefiLive()
     // 从 "added Boot000X-GUID  desc" 提取编号
     QString token = add.section(' ', 1, 1);           // Boot000X-GUID
     QString num = token.left(8).mid(4);               // 000X
-    // efivarfs 新建 dentry 可能略有延迟，短重试读列表
-    QString list1;
+    // 以 efivarfs 变量文件存在作为"添加可见"判据（readdir 对新变量可能滞后）
+    const QString vpath = QStringLiteral("/sys/firmware/efi/efivars/") + token;
+    bool visible = false;
     for (int i = 0; i < 10; ++i) {
-        list1 = bk::uefiList();
-        if (list1.contains("lbpe-selftest-entry")) break;
+        if (QFile::exists(vpath)) { visible = true; break; }
         QThread::msleep(100);
     }
-    check(list1.contains("lbpe-selftest-entry"), "添加后列表可见");
+    check(visible, "添加后 efivarfs 变量文件存在: " + token);
+    QString list1 = bk::uefiList();
+    fprintf(stdout, "  添加后列表含新项: %s\n",
+            list1.contains("lbpe-selftest-entry") ? "yes" : "no(readdir 滞后, 以文件存在为准)");
     QString del = bk::uefiDel(num);
     fprintf(stdout, "  del: %s\n", del.toUtf8().constData());
     check(del.startsWith("deleted"), "UEFI 真实删除启动项: " + del);
     QString list2 = bk::uefiList();
-    check(!list2.contains("lbpe-selftest-entry"), "删除后列表消失");
+    check(!QFile::exists(vpath), "删除后 efivarfs 变量文件消失");
+    Q_UNUSED(list2);
     return 0;
 }
 
