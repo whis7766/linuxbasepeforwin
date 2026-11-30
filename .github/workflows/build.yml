@@ -378,11 +378,10 @@ jobs:
           ISO=$(ls iso/*.iso | head -1)
           if [ "${{ matrix.firmware }}" = "uefi" ]; then
             # OVMF 必须走正常 EFI 引导(grub->EFI stub)才有真实 efivarfs；
-            # -kernel/fw_cfg 直引会早 panic 且无 EFI runtime。用标志文件把 grub 默认切到自检项。
-            xorriso -indev "$ISO" -outdev boot/selftest.iso \
-              -map ci/selftest.flag /boot/selftest.flag -boot_image any replay
+            # 直接引导构建期产出的自检默认 ISO（grub default=selftest），不重打包主 ISO。
+            STISO=$(ls iso/*selftest*.iso | head -1)
             timeout 240 qemu-system-x86_64 -m 2048 -smp 2 -display none -no-reboot \
-              -bios /usr/share/ovmf/OVMF.fd -cdrom boot/selftest.iso \
+              -bios /usr/share/ovmf/OVMF.fd -cdrom "$STISO" \
               -serial file:serial-uefi.log || true
           else
             timeout 240 qemu-system-x86_64 -m 2048 -smp 2 -display none -no-reboot \

@@ -1,1 +1,0 @@
-CI marker: presence of /boot/selftest.flag in the ISO makes grub default to the selftest entry.
