@@ -51,6 +51,26 @@
 //  - 小屏整页可滚动；Ctrl+1..8 切页。
 // ---------------------------------------------------------------------------
 
+// QFileSystemModel 的表头固定是英文（Name/Size/Type/Date Modified），与界面其余中文不一致，
+// 用一层薄子类把表头换成中文；其余行为全部沿用父类。
+class FmModel : public QFileSystemModel
+{
+public:
+    using QFileSystemModel::QFileSystemModel;
+    QVariant headerData(int section, Qt::Orientation o, int role) const override
+    {
+        if (o == Qt::Horizontal && role == Qt::DisplayRole) {
+            switch (section) {
+            case 0: return QStringLiteral("名称");
+            case 1: return QStringLiteral("大小");
+            case 2: return QStringLiteral("类型");
+            case 3: return QStringLiteral("修改时间");
+            }
+        }
+        return QFileSystemModel::headerData(section, o, role);
+    }
+};
+
 static QFont titleFont()
 {
     QFont f; f.setPointSize(f.pointSize() + 2); f.setBold(true); return f;
@@ -321,12 +341,13 @@ QWidget *MainWindow::buildFileManagerPage()
     gMnt->layout()->addLayout(mrow);
     lay->addWidget(gMnt);
 
-    auto *model = new QFileSystemModel; model->setRootPath(QStringLiteral("/mnt"));
+    auto *model = new FmModel; model->setRootPath(QStringLiteral("/mnt"));
     model->setNameFilters({QStringLiteral("*")});
     model->setNameFilterDisables(false);
     auto *tree = new QTreeView; tree->setObjectName(QStringLiteral("fmTree"));
     tree->setModel(model); tree->setRootIndex(model->index(QStringLiteral("/mnt")));
     tree->setSortingEnabled(true);
+    tree->sortByColumn(0, Qt::AscendingOrder);
     tree->setAlternatingRowColors(true);
     tree->setSelectionMode(QAbstractItemView::SingleSelection);
     tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
@@ -335,7 +356,7 @@ QWidget *MainWindow::buildFileManagerPage()
     auto *up = actBtn(QStringLiteral("上级"), QStringLiteral("回到上一级目录"));
     auto *refresh = actBtn(QStringLiteral("刷新"), QStringLiteral("重新读取目录"));
     auto *prow = new QHBoxLayout; prow->addWidget(new QLabel(QStringLiteral("当前"))); prow->addWidget(pathBar, 1); prow->addWidget(up); prow->addWidget(refresh);
-    auto *selInfo = new QLabel(QStringLiteral("未选择")); selInfo->setStyleSheet(QStringLiteral("color:#555;"));
+    auto *selInfo = new QLabel(QStringLiteral("未选择 · 目录为空说明尚未挂载 NTFS 分区，先在上方“挂载”区选分区挂载")); selInfo->setStyleSheet(QStringLiteral("color:#555;"));
     auto *gBrowse = group(QStringLiteral("浏览"));
     gBrowse->layout()->addLayout(prow);
     gBrowse->layout()->addWidget(tree, 1);
