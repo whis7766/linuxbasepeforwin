@@ -147,12 +147,22 @@ static QScrollArea *wrapPage(QWidget *inner)
     return sa;
 }
 
-static QGroupBox *group(const QString &title)
+// 薄子类：把 layout() 的静态返回类型收窄为 QVBoxLayout*，便于 ->layout()->addLayout/addWidget。
+class GroupBox : public QGroupBox
 {
-    auto *g = new QGroupBox(title);
-    auto *l = new QVBoxLayout(g);
-    l->setSpacing(8);
-    return g;
+public:
+    explicit GroupBox(const QString &title) : QGroupBox(title), m_box(new QVBoxLayout(this))
+    {
+        m_box->setSpacing(8);
+    }
+    QVBoxLayout *layout() const { return m_box; }
+private:
+    QVBoxLayout *m_box;
+};
+
+static GroupBox *group(const QString &title)
+{
+    return new GroupBox(title);
 }
 
 static QString humanSize(quint64 bytes)
