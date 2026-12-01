@@ -45,6 +45,20 @@ static enum wimlib_progress_status prog(enum wimlib_progress_msg msg,
         quint64 done = info->write_streams.completed_bytes;
         if (total) (*log)(QString("progress %1%").arg(done * 100 / total));
     }
+    if (log && info && msg == WIMLIB_PROGRESS_MSG_EXTRACT_STREAMS) {
+        static int lastPct = -1;
+        quint64 total = info->extract.total_bytes;
+        quint64 done = info->extract.completed_bytes;
+        if (total) {
+            int pct = int(done * 100 / total);
+            if (pct / 10 != lastPct / 10) {
+                lastPct = pct;
+                (*log)(QString("解包 %1%（%2 / %3 MiB，已处理 %4/%5 个文件）")
+                       .arg(pct).arg(done >> 20).arg(total >> 20)
+                       .arg(info->extract.current_file_count).arg(info->extract.total_file_count));
+            }
+        }
+    }
     return WIMLIB_PROGRESS_STATUS_CONTINUE;
 }
 
@@ -101,13 +115,34 @@ QString wimApply(const QString &wim, int index, const QString &dest, LogFn log)
     int r = wimlib_open_wim(p.constData(), 0, &w);
     if (r) return QString("open_wim: %1").arg(wimlib_get_error_string((enum wimlib_error_code)r));
     wimlib_register_progress_function(w, prog, &log);
+    wimlib_set_print_errors(true);
+
+    // 把 wimlib 自己的 stderr 详情（具体哪个文件、errno 是什么）带回去，
+    // 否则只剩一句 "Failed to open a file"，没法定位。
+    QString detail;
+    FILE *ef = fopen("/tmp/wim-apply.err", "w+");
+    int saved = -1;
+    if (ef) { fflush(stderr); saved = dup(2); if (saved >= 0) dup2(fileno(ef), 2); }
+
     r = wimlib_extract_image(w, index, t.constData(), 0);
     if (r == WIMLIB_ERR_NTFS_3G) {
         // 目标文件系统不支持安全描述符时，退回不还原 ACL。
         r = wimlib_extract_image(w, index, t.constData(), WIMLIB_EXTRACT_FLAG_NO_ACLS);
     }
+
+    if (ef) {
+        fflush(stderr);
+        if (saved >= 0) { dup2(saved, 2); close(saved); }
+        fseek(ef, 0, SEEK_SET);
+        char b[16384]; size_t n = fread(b, 1, sizeof b, ef);
+        fclose(ef);
+        if (n) detail = QString::fromUtf8(b, int(n)).trimmed();
+    }
     wimlib_free(w);
-    return r ? QString("wimlib: %1").arg(wimlib_get_error_string((enum wimlib_error_code)r)) : QString("OK");
+    if (!r) return QString("OK");
+    QString msg = QString("wimlib: %1").arg(wimlib_get_error_string((enum wimlib_error_code)r));
+    if (!detail.isEmpty()) msg += "\n" + detail;
+    return msg;
 }
 
 // ---------------- Disk (ioctl) ----------------
