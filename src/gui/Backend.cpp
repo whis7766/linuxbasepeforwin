@@ -1112,8 +1112,13 @@ QString fsMount(const QString &dev, const QString &dir)
     // ntfs3 拒绝脏卷时用 force 重试（Windows 未正常关机后的常见状态）。
     if (mount(s.constData(), t.constData(), "ntfs3", 0, "force") == 0)
         return QString("mounted ntfs3 (force)");
+    // ESP / U 盘通常是 FAT32：ntfs3 必然失败，这时改按 vfat 挂载（UEFI 引导修复需要它）。
+    if (mount(s.constData(), t.constData(), "vfat", 0, nullptr) == 0)
+        return QString("mounted vfat");
+    if (mount(s.constData(), t.constData(), "exfat", 0, nullptr) == 0)
+        return QString("mounted exfat");
     errno = first;
-    return err("mount ntfs3");
+    return err("mount ntfs3/vfat/exfat");
 }
 
 QString fsUnmount(const QString &dir)
