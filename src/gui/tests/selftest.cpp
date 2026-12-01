@@ -30,14 +30,18 @@
 #include <QInputDialog>
 #include <QTimer>
 #include <QEventLoop>
+#include <QStringList>
 #include <cstdio>
 
 static int fails = 0;
+static QStringList failNames;
 
 static void check(bool ok, const QString &what)
 {
-    fprintf(ok ? stdout : stderr, "[%s] %s\n", ok ? "PASS" : "FAIL", what.toUtf8().constData());
-    if (!ok) fails++;
+    // 统一走 stdout 并立即 flush：stderr 无缓冲而 stdout 有缓冲会导致控制台乱序
+    fprintf(stdout, "[%s] %s\n", ok ? "PASS" : "FAIL", what.toUtf8().constData());
+    fflush(stdout);
+    if (!ok) { fails++; failNames << what; }
 }
 
 static int runWim(const QString &work)
@@ -460,7 +464,10 @@ static int runAll()
     fprintf(stdout, "-- uefi live --\n"); runUefiLive();
     // GUI 渲染另由宿主 offscreen 自检与 PVE 实机 linuxfb 截图覆盖；串口自检不依赖 offscreen 插件。
 
+    for (const QString &n : failNames)
+        fprintf(stdout, "  FAILED: %s\n", n.toUtf8().constData());
     fprintf(stdout, "== ALL: %d failure(s) ==\n", fails);
+    fflush(stdout);
     return fails == 0 ? 0 : 1;
 }
 
