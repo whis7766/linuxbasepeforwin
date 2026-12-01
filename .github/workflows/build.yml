@@ -392,12 +392,13 @@ jobs:
           if [ "${{ matrix.firmware }}" = "uefi" ]; then
             # OVMF 必须走正常 EFI 引导(grub->EFI stub)才有真实 efivarfs；
             # 直接引导构建期产出的自检默认 ISO（grub default=selftest），不重打包主 ISO。
+            # -smp 1：规避 6.12 crng/jump-label 文本补丁在多核下的偶发 int3 oops。
             STISO=$(ls iso/*selftest*.iso | head -1)
-            timeout 240 qemu-system-x86_64 -m 2048 -smp 2 -display none -no-reboot \
+            timeout 240 qemu-system-x86_64 -m 2048 -smp 1 -display none -no-reboot \
               -bios /usr/share/ovmf/OVMF.fd -cdrom "$STISO" \
               -serial file:serial-uefi.log || true
           else
-            timeout 240 qemu-system-x86_64 -m 2048 -smp 2 -display none -no-reboot \
+            timeout 240 qemu-system-x86_64 -m 2048 -smp 1 -display none -no-reboot \
               -kernel boot/bzImage -initrd boot/rootfs.cpio.gz \
               -append "console=ttyS0,115200 lbpe.selftest=all" \
               -serial file:serial-bios.log -cdrom "$ISO" || true
