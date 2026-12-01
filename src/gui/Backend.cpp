@@ -1066,6 +1066,16 @@ QString windowsBootRepair(const QString &espMount, const QString &winMount)
             steps << (QFile::copy(srcMgr, espMgr) ? "已复制 bootmgr.efi 到 ESP" : "复制 bootmgr.efi 失败");
         }
     }
+    // 兜底路径：固件在没有任何启动项时会按可移除介质约定启动 \EFI\Boot\BOOTX64.EFI，
+    // bcdboot 也会写这一份；没有它，新盘首次 UEFI 启动可能直接停在固件菜单。
+    const QString fbDir = espMount + "/EFI/Boot";
+    const QString fbEfi = fbDir + "/BOOTX64.EFI";
+    if (!QFile::exists(fbEfi)) {
+        QDir().mkpath(fbDir);
+        steps << (QFile::copy(espFw, fbEfi) ? "已写入兜底启动文件 EFI/Boot/BOOTX64.EFI"
+                                            : "写入兜底启动文件失败");
+    }
+
     // BCD 存储：ESP 缺失时从 Windows 卷 /Boot/BCD 复制（NVRAM 里的 Windows
     // 启动项指向 ESP 上的这份存储，缺失会直接报 0xc000000f）。
     const QString espBcd = espDir + "/BCD";
