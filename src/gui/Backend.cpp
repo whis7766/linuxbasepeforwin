@@ -11,6 +11,8 @@
 #include <sys/xattr.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <cstring>
 #include <linux/reboot.h>
 #include <linux/fs.h>
 #include <linux/blkpg.h>
@@ -1039,6 +1041,70 @@ QString uefiDrvList()
 
 // Windows UEFI 引导文件修复：确保 ESP 上有 bootmgfw.efi / bootmgr.efi。
 // 仅复制缺失文件，不覆盖已有文件，不改动 BCD。
+// ---- WIM 直接部署后的引导卷：从 GPT 读出分区/磁盘 GUID，重写 BCD 设备元素 ----
+static QString devOfMountPath(const QString &dir)
+{
+    struct stat st{};
+    if (stat(dir.toUtf8().constData(), &st) != 0) return QString();
+    const QString p = QStringLiteral("/sys/dev/block/%1:%2").arg(int(major(st.st_dev))).arg(int(minor(st.st_dev)));
+    const QString real = QFileInfo(p).canonicalFilePath();
+    if (real.isEmpty()) return QString();
+    return QStringLiteral("/dev/") + QFileInfo(real).fileName();
+}
+
+static quint64 leToU64(const uchar *p)
+{
+    quint64 v = 0;
+    for (int i = 7; i >= 0; --i) v = (v << 8) | p[i];
+    return v;
+}
+
+// 纯文件读取 GPT：按分区起始 LBA 找到条目，取分区唯一 GUID 与磁盘 GUID。
+static bool gptGuidsOfPartition(const QString &partDev, QByteArray *partGuid, QByteArray *diskGuid)
+{
+    if (partDev.isEmpty()) return false;
+    const QString name = QFileInfo(partDev).fileName();
+    QFile startFile("/sys/class/block/" + name + "/start");
+    if (!startFile.open(QIODevice::ReadOnly)) return false;
+    const quint64 startSector = startFile.readAll().trimmed().toULongLong();
+    if (startSector == 0) return false;
+    const QString real = QFileInfo("/sys/class/block/" + name).canonicalFilePath();
+    const QString diskName = QFileInfo(QFileInfo(real).path()).fileName();
+    QFile disk("/dev/" + diskName);
+    if (!disk.open(QIODevice::ReadOnly)) return false;
+    uchar hdr[512];
+    if (disk.seek(512) != 512 || disk.read(reinterpret_cast<char *>(hdr), 512) != 512) return false;
+    if (memcmp(hdr, "EFI PART", 8) != 0) return false;
+    const quint64 entLba = leToU64(hdr + 72);
+    const quint32 entNum = quint32(leToU64(hdr + 80) & 0xffffffffu);
+    const quint32 entSize = quint32(leToU64(hdr + 84) & 0xffffffffu);
+    if (entNum == 0 || entSize < 128 || entSize > 512) return false;
+    if (diskGuid) *diskGuid = QByteArray(reinterpret_cast<const char *>(hdr + 56), 16);
+    QByteArray ent(entSize, '\0');
+    for (quint32 i = 0; i < entNum; ++i) {
+        if (disk.seek(qint64(entLba * 512) + qint64(i) * entSize) < 0) return false;
+        if (disk.read(ent.data(), entSize) != qint64(entSize)) return false;
+        if (leToU64(reinterpret_cast<const uchar *>(ent.constData())) == 0) continue;
+        if (leToU64(reinterpret_cast<const uchar *>(ent.constData() + 32)) != startSector) continue;
+        if (partGuid) *partGuid = ent.mid(16, 16);
+        return true;
+    }
+    return false;
+}
+
+// BCD 设备元素（0x21000001/0x11000001）的二进制结构：分区设备 + GPT GUID。
+static QString bcdPartitionDeviceHex(const QByteArray &partGuid, const QByteArray &diskGuid)
+{
+    if (partGuid.size() != 16 || diskGuid.size() != 16) return QString();
+    QByteArray d(0x58, '\0');
+    d[0x10] = char(0x06);          // 设备类型：分区
+    d[0x18] = char(0x48);
+    d[0x34] = char(0x00);          // 分区表类型：GPT
+    memcpy(d.data() + 0x20, partGuid.constData(), 16);
+    memcpy(d.data() + 0x38, diskGuid.constData(), 16);
+    return QString::fromLatin1(d.toHex());
+}
+
 QString windowsBootRepair(const QString &espMount, const QString &winMount)
 {
     const QString espDir = espMount + "/EFI/Microsoft/Boot";
@@ -1076,17 +1142,53 @@ QString windowsBootRepair(const QString &espMount, const QString &winMount)
                                             : "写入兜底启动文件失败");
     }
 
-    // BCD 存储：ESP 缺失时从 Windows 卷 /Boot/BCD 复制（NVRAM 里的 Windows
-    // 启动项指向 ESP 上的这份存储，缺失会直接报 0xc000000f）。
+    // BCD 存储：WIM 直接部署的镜像里没有 /Boot/BCD（那是 Windows 安装程序用 bcdboot 生成的），
+    // 所以优先从 Windows 卷复制；没有就用内置模板生成一份，再把设备元素重写到真实分区。
     const QString espBcd = espDir + "/BCD";
     const QString srcBcd = winMount + "/Boot/BCD";
+    const QString tmplBcd = QStringLiteral("/usr/share/lbpe/BCD-template");
     if (QFile::exists(espBcd)) {
         steps << "ESP 已有 BCD 存储，未覆盖";
     } else if (QFile::exists(srcBcd)) {
         QDir().mkpath(espDir);
         steps << (QFile::copy(srcBcd, espBcd) ? "已从 Windows 卷复制 BCD 存储到 ESP" : "复制 BCD 存储失败");
+    } else if (QFile::exists(tmplBcd)) {
+        QDir().mkpath(espDir);
+        steps << (QFile::copy(tmplBcd, espBcd) ? "已用内置模板生成 ESP 上的 BCD 存储" : "复制 BCD 模板失败");
     } else {
-        steps << "未找到 Windows 卷的 " + srcBcd + "，无法复制 BCD 存储";
+        steps << "未找到可用的 BCD 来源（Windows 卷 /Boot/BCD 与内置模板都缺失）";
+    }
+
+    // 设备元素必须指向本次部署的 ESP / Windows 分区，否则 bootmgr 会在别处找 winload，
+    // 表现为 0xc000000f（找不到引导设备）。
+    if (QFile::exists(espBcd)) {
+        const QString espDev = devOfMountPath(espMount);
+        const QString winDev = devOfMountPath(winMount);
+        QByteArray espPg, espDg, winPg, winDg;
+        const char *bm = "{9dea862c-5cdd-4e70-acc1-f32b344d4795}";
+        const char *os = "{b2721d73-1db4-4c62-bf78-c548a880142d}";
+        if (gptGuidsOfPartition(espDev, &espPg, &espDg)) {
+            const QString hex = bcdPartitionDeviceHex(espPg, espDg);
+            steps << "BCD {bootmgr} 设备 -> " + espDev + " " + bcdSetElement(espBcd, QString::fromUtf8(bm), "11000001", 3, hex);
+        } else {
+            steps << "无法读出 ESP 的 GPT 分区 GUID（" + espDev + "），未重写 {bootmgr} 设备";
+        }
+        if (gptGuidsOfPartition(winDev, &winPg, &winDg)) {
+            const QString hex = bcdPartitionDeviceHex(winPg, winDg);
+            steps << "BCD {default} device -> " + winDev + " " + bcdSetElement(espBcd, QString::fromUtf8(os), "11000001", 3, hex);
+            steps << "BCD {default} osdevice -> " + winDev + " " + bcdSetElement(espBcd, QString::fromUtf8(os), "21000001", 3, hex);
+        } else {
+            steps << "无法读出 Windows 分区的 GPT 分区 GUID（" + winDev + "），未重写 {default} 设备";
+        }
+        steps << "BCD {bootmgr} path " + bcdSetElement(espBcd, QString::fromUtf8(bm), "12000002", 1,
+                                                       QStringLiteral("\\EFI\\Microsoft\\Boot\\bootmgfw.efi"));
+        steps << "BCD {default} path " + bcdSetElement(espBcd, QString::fromUtf8(os), "12000002", 1,
+                                                       QStringLiteral("\\Windows\\system32\\winload.efi"));
+        steps << "BCD {default} systemroot " + bcdSetElement(espBcd, QString::fromUtf8(os), "22000002", 1,
+                                                             QStringLiteral("\\Windows"));
+        steps << "BCD 默认项 -> {default} " + bcdSetElement(espBcd, QString::fromUtf8(bm), "23000003", 1, QString::fromUtf8(os));
+        steps << "BCD 显示顺序 -> {default} " + bcdSetElement(espBcd, QString::fromUtf8(bm), "24000001", 7, QString::fromUtf8(os));
+        steps << "BCD 超时 30s " + bcdSetElement(espBcd, QString::fromUtf8(bm), "25000004", 4, QStringLiteral("30"));
     }
 
     steps << "下一步：用 ESP 分区生成设备路径，路径填 \\EFI\\Microsoft\\Boot\\bootmgfw.efi，再添加为启动项并置顶";

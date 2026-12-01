@@ -411,7 +411,7 @@ static int runDeploy(const QString &wimPath, int index, const QString &winPart, 
         QStringLiteral("/Windows/System32/config/SYSTEM"),
         QStringLiteral("/Windows/explorer.exe"),
         QStringLiteral("/Windows/Boot/EFI/bootmgfw.efi"),
-        QStringLiteral("/Boot/BCD"),
+        QStringLiteral("/Windows/System32/winload.efi"),
     };
     for (const QString &p : must) {
         const QString full = winMount + p;
@@ -437,6 +437,12 @@ static int runDeploy(const QString &wimPath, int index, const QString &winPart, 
     check(rep.contains(QStringLiteral("bootmgfw")), "引导修复写入 bootmgfw.efi");
     check(QFile::exists(espMount + "/EFI/Microsoft/Boot/BCD"), "ESP 存在 BCD 存储");
     check(QFile::exists(espMount + "/EFI/Boot/BOOTX64.EFI"), "ESP 存在兜底 BOOTX64.EFI");
+    check(rep.contains(QStringLiteral("BCD {default} device ->")), "BCD 设备元素已指向 Windows 分区");
+    check(rep.contains(QStringLiteral("{bootmgr} 设备 ->")), "BCD 启动管理器设备已指向 ESP");
+    {
+        QFile f(espMount + "/EFI/Microsoft/Boot/BCD");
+        check(f.exists() && f.size() > 4096, "BCD 存储非空");
+    }
 
     bk::fsUnmount(espMount);
     bk::fsUnmount(winMount);
