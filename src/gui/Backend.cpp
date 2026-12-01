@@ -706,8 +706,14 @@ QString bcdSetElement(const QString &file, const QString &guid, const QString &e
     if (type == hive_t_REG_SZ || type == hive_t_REG_EXPAND_SZ) {
         val = toUtf16(value);
     } else if (type == hive_t_REG_MULTI_SZ) {
-        for (const QString &s : value.split('\n', Qt::SkipEmptyParts)) val += toUtf16(s);
-        val.append((char)0); val.append((char)0);
+        // 每个串只保留内容，终止符统一在末尾补一次（否则会写出多余的 NUL 串）
+        for (const QString &s : value.split('\n', Qt::SkipEmptyParts)) {
+            QByteArray u = toUtf16(s);
+            u.chop(2);
+            val += u;
+            val.append((char)0);
+        }
+        val.append((char)0);
     } else if (type == hive_t_REG_DWORD) {
         quint32 v = value.trimmed().startsWith("0x", Qt::CaseInsensitive)
                     ? value.trimmed().toUInt(nullptr, 16) : value.trimmed().toUInt();
@@ -1188,7 +1194,7 @@ QString windowsBootRepair(const QString &espMount, const QString &winMount)
                                                              QStringLiteral("\\Windows"));
         steps << "BCD 默认项 -> {default} " + bcdSetElement(espBcd, QString::fromUtf8(bm), "23000003", 1, QString::fromUtf8(os));
         steps << "BCD 显示顺序 -> {default} " + bcdSetElement(espBcd, QString::fromUtf8(bm), "24000001", 7, QString::fromUtf8(os));
-        steps << "BCD 超时 30s " + bcdSetElement(espBcd, QString::fromUtf8(bm), "25000004", 4, QStringLiteral("30"));
+        steps << "BCD 超时 30s " + bcdSetElement(espBcd, QString::fromUtf8(bm), "25000004", 3, QStringLiteral("1e000000"));
     }
 
     steps << "下一步：用 ESP 分区生成设备路径，路径填 \\EFI\\Microsoft\\Boot\\bootmgfw.efi，再添加为启动项并置顶";
