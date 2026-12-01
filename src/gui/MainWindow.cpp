@@ -8,6 +8,7 @@
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QLabel>
 #include <QPushButton>
 #include <QPlainTextEdit>
@@ -30,70 +31,229 @@
 #include <QDir>
 #include <QtConcurrent>
 #include <QMetaObject>
+#include <QScrollArea>
+#include <QGroupBox>
+#include <QTableWidget>
+#include <QHeaderView>
+#include <QProgressBar>
+#include <QStatusBar>
+#include <QShortcut>
+#include <QKeySequence>
+#include <QStyleFactory>
+#include <QTimer>
+
+// ---------------------------------------------------------------------------
+// 可用性约定：
+//  - 每页 = 标题 + 一句说明 + 若干 QGroupBox 分区；输入一律带标签/占位/tooltip。
+//  - 列表用表格（磁盘 / UEFI 启动项），不再把结构数据糊进日志。
+//  - 危险操作红色按钮 + 明确后果的确认框（默认 No）。
+//  - 异步操作带忙进度条并禁用触发按钮；结果进等宽日志 + 状态栏。
+//  - 小屏整页可滚动；Ctrl+1..8 切页。
+// ---------------------------------------------------------------------------
 
 static QFont titleFont()
 {
-    QFont f; f.setPointSize(f.pointSize() + 3); f.setBold(true); return f;
+    QFont f; f.setPointSize(f.pointSize() + 2); f.setBold(true); return f;
+}
+
+static QFont monoFont()
+{
+    QFont f(QStringLiteral("DejaVu Sans Mono"));
+    f.setStyleHint(QFont::Monospace);
+    f.setPointSize(qMax(10, QFont().pointSize() - 1));
+    return f;
 }
 
 static QPlainTextEdit *makeLog()
 {
-    auto *l = new QPlainTextEdit; l->setReadOnly(true); l->setMaximumBlockCount(5000); return l;
+    auto *l = new QPlainTextEdit;
+    l->setReadOnly(true);
+    l->setMaximumBlockCount(5000);
+    l->setFont(monoFont());
+    l->setPlaceholderText(QStringLiteral("操作日志"));
+    l->setMinimumHeight(110);
+    return l;
 }
 
-// Append from any thread safely.
 static void post(QPlainTextEdit *log, const QString &s)
 {
     QMetaObject::invokeMethod(log, [log, s]() { log->appendPlainText(s); }, Qt::QueuedConnection);
 }
 
-// Run a native backend op off the UI thread.
-static void async(QPlainTextEdit *log, std::function<QString()> fn)
+// 异步执行后端操作：忙进度 + 禁用按钮 + 状态栏提示。
+static void async(QPlainTextEdit *log, std::function<QString()> fn,
+                  QProgressBar *bar = nullptr, QPushButton *btn = nullptr)
 {
     post(log, QStringLiteral("… 执行中"));
-    QtConcurrent::run([log, fn]() { post(log, fn()); });
+    if (bar) { bar->setRange(0, 0); bar->show(); }
+    if (btn) btn->setEnabled(false);
+    QtConcurrent::run([log, fn, bar, btn]() {
+        QString r = fn();
+        QMetaObject::invokeMethod(log, [log, r, bar, btn]() {
+            log->appendPlainText(r);
+            if (bar) { bar->setRange(0, 1); bar->setValue(0); bar->hide(); }
+            if (btn) btn->setEnabled(true);
+            if (auto *sb = qApp->activeWindow() ? qApp->activeWindow()->findChild<QStatusBar *>() : nullptr)
+                sb->showMessage(r.left(120), 8000);
+        }, Qt::QueuedConnection);
+    });
+}
+
+static QPushButton *dangerBtn(const QString &text, const QString &tip)
+{
+    auto *b = new QPushButton(text);
+    b->setObjectName(QStringLiteral("danger"));
+    b->setToolTip(tip);
+    b->setMinimumHeight(34);
+    return b;
+}
+
+static QPushButton *actBtn(const QString &text, const QString &tip)
+{
+    auto *b = new QPushButton(text);
+    b->setToolTip(tip);
+    b->setMinimumHeight(34);
+    return b;
+}
+
+static bool confirm(QWidget *parent, const QString &title, const QString &text)
+{
+    QMessageBox mb(QMessageBox::Warning, title, text,
+                   QMessageBox::Yes | QMessageBox::No, parent);
+    mb.setDefaultButton(QMessageBox::No);
+    mb.button(QMessageBox::Yes)->setText(QStringLiteral("确认执行"));
+    mb.button(QMessageBox::No)->setText(QStringLiteral("取消"));
+    return mb.exec() == QMessageBox::Yes;
+}
+
+static QWidget *pageHeader(const QString &title, const QString &desc)
+{
+    auto *w = new QWidget;
+    auto *l = new QVBoxLayout(w);
+    l->setContentsMargins(0, 0, 0, 0);
+    auto *h = new QLabel(title); h->setFont(titleFont());
+    auto *d = new QLabel(desc); d->setWordWrap(true);
+    d->setStyleSheet(QStringLiteral("color:#555;"));
+    l->addWidget(h); l->addWidget(d);
+    return w;
+}
+
+static QScrollArea *wrapPage(QWidget *inner)
+{
+    auto *sa = new QScrollArea;
+    sa->setWidgetResizable(true);
+    sa->setFrameShape(QFrame::NoFrame);
+    sa->setWidget(inner);
+    return sa;
+}
+
+static QGroupBox *group(const QString &title)
+{
+    auto *g = new QGroupBox(title);
+    auto *l = new QVBoxLayout(g);
+    l->setSpacing(8);
+    return g;
+}
+
+static QString humanSize(quint64 bytes)
+{
+    const char *u[] = {"B", "KiB", "MiB", "GiB", "TiB"};
+    double v = double(bytes); int i = 0;
+    while (v >= 1024 && i < 4) { v /= 1024; i++; }
+    return QString("%1 %2").arg(v, 0, 'f', i ? 1 : 0).arg(QLatin1String(u[i]));
 }
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 {
+    QApplication::setStyle(QStyleFactory::create(QStringLiteral("Fusion")));
+    setStyleSheet(QStringLiteral(
+        "QGroupBox{font-weight:bold;border:1px solid #bbb;border-radius:6px;margin-top:12px;padding:8px;}"
+        "QGroupBox::title{subcontrol-origin:margin;left:10px;padding:0 4px;}"
+        "QPushButton{padding:6px 14px;}"
+        "QPushButton#danger{background:#c0392b;color:white;font-weight:bold;}"
+        "QPushButton#danger:hover{background:#e74c3c;}"
+        "QPushButton:disabled{color:#999;}"
+        "QLineEdit,QComboBox,QSpinBox,QPlainTextEdit{padding:4px;}"
+        "QTableWidget{gridline-color:#ddd;}"
+        "QHeaderView::section{background:#eee;padding:4px;border:none;font-weight:bold;}"
+        "QTabBar::tab{padding:8px 16px;}"
+        "QStatusBar{color:#333;}"));
     setWindowTitle(QStringLiteral("linuxbasepeforwin — Windows 磁盘维护 (Live RAM)"));
-    resize(1024, 700);
+    resize(1180, 780);
+
     m_tabs = new QTabWidget(this);
-    m_tabs->addTab(buildWimPage(), QStringLiteral("WIM 备份/还原"));
-    m_tabs->addTab(buildFileManagerPage(), QStringLiteral("文件管理器"));
-    m_tabs->addTab(buildDiskPage(), QStringLiteral("磁盘管理"));
-    m_tabs->addTab(buildBcdPage(), QStringLiteral("BCD 引导"));
-    m_tabs->addTab(buildUefiPage(), QStringLiteral("UEFI 启动项"));
-    m_tabs->addTab(buildBitLockerPage(), QStringLiteral("BitLocker 解密"));
-    m_tabs->addTab(buildPowerPage(), QStringLiteral("电源"));
-    m_tabs->addTab(buildAboutPage(), QStringLiteral("关于"));
+    m_tabs->setDocumentMode(true);
+    m_tabs->addTab(wrapPage(buildWimPage()), QStringLiteral("WIM 备份/还原"));
+    m_tabs->addTab(wrapPage(buildFileManagerPage()), QStringLiteral("文件管理器"));
+    m_tabs->addTab(wrapPage(buildDiskPage()), QStringLiteral("磁盘管理"));
+    m_tabs->addTab(wrapPage(buildBcdPage()), QStringLiteral("BCD 引导"));
+    m_tabs->addTab(wrapPage(buildUefiPage()), QStringLiteral("UEFI 启动项"));
+    m_tabs->addTab(wrapPage(buildBitLockerPage()), QStringLiteral("BitLocker 解密"));
+    m_tabs->addTab(wrapPage(buildPowerPage()), QStringLiteral("电源"));
+    m_tabs->addTab(wrapPage(buildAboutPage()), QStringLiteral("关于"));
     setCentralWidget(m_tabs);
+
+    for (int i = 0; i < 8; ++i) {
+        auto *sc = new QShortcut(QKeySequence(QString("Ctrl+%1").arg(i + 1)), this);
+        connect(sc, &QShortcut::activated, this, [this, i]() { m_tabs->setCurrentIndex(i); });
+    }
+    statusBar()->showMessage(QStringLiteral("就绪  ·  Ctrl+1..8 切换页  ·  红色按钮为危险操作，需二次确认"));
 }
 
 QWidget *MainWindow::buildWimPage()
 {
     auto *page = new QWidget; auto *lay = new QVBoxLayout(page);
-    auto *h = new QLabel(QStringLiteral("WIM 备份 / 还原 (libwim 原生)")); h->setFont(titleFont()); lay->addWidget(h);
-    auto *src = new QLineEdit; src->setPlaceholderText(QStringLiteral("源目录/挂载点 (capture)"));
-    src->setText(QStringLiteral("/mnt/win"));
-    auto *wim = new QLineEdit; wim->setPlaceholderText(QStringLiteral("WIM 文件路径"));
-    wim->setText(QStringLiteral("/tmp/backup.wim"));
-    auto *ex = new QPlainTextEdit; ex->setPlaceholderText(QStringLiteral("排除列表，每行一个 (可选)")); ex->setMaximumHeight(80);
-    ex->setTabChangesFocus(true);
-    auto *cap = new QPushButton(QStringLiteral("捕获 Capture"));
-    auto *idx = new QSpinBox; idx->setMinimum(1);
-    auto *dest = new QLineEdit; dest->setPlaceholderText(QStringLiteral("应用目标目录 (apply)"));
-    dest->setText(QStringLiteral("/mnt/win"));
-    auto *app = new QPushButton(QStringLiteral("应用 Apply"));
-    auto *log = makeLog();
-    auto *srcBrowse = new QPushButton(QStringLiteral("浏览…"));
-    auto *srcRow = new QHBoxLayout; srcRow->addWidget(new QLabel(QStringLiteral("源目录"))); srcRow->addWidget(src, 1); srcRow->addWidget(srcBrowse);
-    auto *wimBrowse = new QPushButton(QStringLiteral("保存到…"));
-    auto *wimRow = new QHBoxLayout; wimRow->addWidget(new QLabel(QStringLiteral("WIM 文件"))); wimRow->addWidget(wim, 1); wimRow->addWidget(wimBrowse);
-    auto *destBrowse = new QPushButton(QStringLiteral("浏览…"));
-    lay->addLayout(srcRow); lay->addLayout(wimRow); lay->addWidget(ex); lay->addWidget(cap);
-    auto *row = new QHBoxLayout; row->addWidget(new QLabel(QStringLiteral("索引"))); row->addWidget(idx); row->addWidget(dest, 1); row->addWidget(destBrowse); row->addWidget(app);
-    lay->addLayout(row); lay->addWidget(log, 1);
+    lay->addWidget(pageHeader(QStringLiteral("WIM 备份 / 还原"),
+        QStringLiteral("libwim 原生捕获/应用。备份把目录打包成 .wim；还原把 .wim 的某个索引展开到目标目录（会覆盖同名文件）。")));
+
+    auto *src = new QLineEdit(QStringLiteral("/mnt/win"));
+    src->setObjectName(QStringLiteral("wimSrc"));
+    src->setPlaceholderText(QStringLiteral("要备份的目录 / 已挂载的 Windows 分区"));
+    auto *wim = new QLineEdit(QStringLiteral("/tmp/backup.wim"));
+    wim->setObjectName(QStringLiteral("wimPath"));
+    wim->setPlaceholderText(QStringLiteral("输出的 .wim 文件路径"));
+    auto *ex = new QPlainTextEdit;
+    ex->setPlaceholderText(QStringLiteral("排除列表，每行一个路径模式（可选）"));
+    ex->setMaximumHeight(70); ex->setTabChangesFocus(true);
+    auto *cap = actBtn(QStringLiteral("开始备份 (Capture)"), QStringLiteral("把源目录捕获为 WIM"));
+    cap->setObjectName(QStringLiteral("wimCapture"));
+    auto *srcBrowse = actBtn(QStringLiteral("浏览…"), QStringLiteral("选择源目录"));
+    auto *wimBrowse = actBtn(QStringLiteral("保存到…"), QStringLiteral("选择 WIM 保存位置"));
+
+    auto *gCap = group(QStringLiteral("① 备份（捕获）"));
+    auto *fc = new QFormLayout;
+    auto *r1 = new QHBoxLayout; r1->addWidget(src, 1); r1->addWidget(srcBrowse);
+    auto *r2 = new QHBoxLayout; r2->addWidget(wim, 1); r2->addWidget(wimBrowse);
+    fc->addRow(QStringLiteral("源目录"), r1);
+    fc->addRow(QStringLiteral("WIM 文件"), r2);
+    fc->addRow(QStringLiteral("排除列表"), ex);
+    auto *capRow = new QHBoxLayout; capRow->addStretch(); capRow->addWidget(cap);
+    fc->addRow(capRow);
+    gCap->layout()->addLayout(fc);
+
+    auto *idx = new QSpinBox; idx->setMinimum(1); idx->setToolTip(QStringLiteral("WIM 内镜像索引，从 1 开始"));
+    auto *dest = new QLineEdit(QStringLiteral("/mnt/win"));
+    dest->setObjectName(QStringLiteral("wimDest"));
+    dest->setPlaceholderText(QStringLiteral("还原目标目录"));
+    auto *destBrowse = actBtn(QStringLiteral("浏览…"), QStringLiteral("选择还原目标"));
+    auto *app = actBtn(QStringLiteral("开始还原 (Apply)"), QStringLiteral("把 WIM 索引展开到目标目录"));
+    app->setObjectName(QStringLiteral("wimApply"));
+    auto *gApp = group(QStringLiteral("② 还原（应用）"));
+    auto *fa = new QFormLayout;
+    auto *r3 = new QHBoxLayout; r3->addWidget(dest, 1); r3->addWidget(destBrowse);
+    fa->addRow(QStringLiteral("目标目录"), r3);
+    fa->addRow(QStringLiteral("镜像索引"), idx);
+    auto *appRow = new QHBoxLayout; appRow->addStretch(); appRow->addWidget(app);
+    fa->addRow(appRow);
+    gApp->layout()->addLayout(fa);
+
+    auto *cols = new QHBoxLayout; cols->addWidget(gCap, 1); cols->addWidget(gApp, 1);
+    lay->addLayout(cols);
+
+    auto *bar = new QProgressBar; bar->hide(); bar->setTextVisible(false); bar->setMaximumHeight(6);
+    auto *log = makeLog(); log->setObjectName(QStringLiteral("wimLog"));
+    lay->addWidget(bar); lay->addWidget(log, 1);
+
     connect(srcBrowse, &QPushButton::clicked, page, [=]() {
         QString d = QFileDialog::getExistingDirectory(page, QStringLiteral("选择源目录"), src->text());
         if (!d.isEmpty()) src->setText(d);
@@ -106,28 +266,25 @@ QWidget *MainWindow::buildWimPage()
         QString d = QFileDialog::getExistingDirectory(page, QStringLiteral("选择还原目标"), dest->text());
         if (!d.isEmpty()) dest->setText(d);
     });
-
     connect(cap, &QPushButton::clicked, page, [=]() {
+        QString s = src->text().trimmed(), w = wim->text().trimmed();
+        if (s.isEmpty() || w.isEmpty()) { post(log, QStringLiteral("源目录和 WIM 路径不能为空")); return; }
+        if (!QDir(s).exists()) { post(log, QStringLiteral("源目录不存在: ") + s); return; }
         QString cfg;
         if (!ex->toPlainText().trimmed().isEmpty()) {
             cfg = "/tmp/wim-exclude.cfg";
             QFile f(cfg); f.open(QIODevice::WriteOnly | QIODevice::Text);
             QTextStream ts(&f); ts << "[ExclusionList]\n" << ex->toPlainText() << "\n[ExclusionException]\n"; f.close();
         }
-        QString s = src->text().trimmed(), w = wim->text().trimmed();
-        if (s.isEmpty() || w.isEmpty()) {
-            post(log, QStringLiteral("源目录和 WIM 路径不能为空"));
-            return;
-        }
-        post(log, QString("capture src=[%1] (%2 bytes) wim=[%3]").arg(s).arg(s.toUtf8().size()).arg(w));
-        async(log, [=]() {
-            return bk::wimCapture(s, w, cfg, [log](const QString &m) { post(log, m); });
-        });
+        async(log, [=]() { return bk::wimCapture(s, w, cfg, [log](const QString &m) { post(log, m); }); }, bar, cap);
     });
     connect(app, &QPushButton::clicked, page, [=]() {
         QString w = wim->text().trimmed(), d = dest->text().trimmed(); int i = idx->value();
         if (w.isEmpty() || d.isEmpty()) { post(log, QStringLiteral("WIM 路径和目标目录不能为空")); return; }
-        async(log, [=]() { return bk::wimApply(w, i, d, [log](const QString &m) { post(log, m); }); });
+        if (!QFile::exists(w)) { post(log, QStringLiteral("WIM 文件不存在: ") + w); return; }
+        if (!confirm(page, QStringLiteral("还原 WIM"),
+                     QStringLiteral("将把 %1 的索引 %2 展开到 %3，同名文件会被覆盖。继续？").arg(w).arg(i).arg(d))) return;
+        async(log, [=]() { return bk::wimApply(w, i, d, [log](const QString &m) { post(log, m); }); }, bar, app);
     });
     return page;
 }
@@ -135,44 +292,119 @@ QWidget *MainWindow::buildWimPage()
 QWidget *MainWindow::buildFileManagerPage()
 {
     auto *page = new QWidget; auto *lay = new QVBoxLayout(page);
-    auto *h = new QLabel(QStringLiteral("文件管理器 (NTFS 原生 mount(2)/xattr)")); h->setFont(titleFont()); lay->addWidget(h);
-    auto *mrow = new QHBoxLayout;
-    auto *dev = new QComboBox; dev->setEditable(true);
-    const QStringList devs = bk::blockDevices();
-    for (const QString &d : devs) dev->addItem(d);
-    if (!devs.isEmpty()) dev->setCurrentIndex(devs.size() - 1);
-    dev->setToolTip(QStringLiteral("设备（自动枚举 /proc/partitions）"));
-    auto *dir = new QLineEdit; dir->setText("/mnt/win");
-    auto *mnt = new QPushButton(QStringLiteral("挂载 NTFS"));
-    auto *umnt = new QPushButton(QStringLiteral("卸载"));
-    mrow->addWidget(dev); mrow->addWidget(dir); mrow->addWidget(mnt); mrow->addWidget(umnt); lay->addLayout(mrow);
-    auto *model = new QFileSystemModel; model->setRootPath(QStringLiteral("/mnt"));
-    auto *tree = new QTreeView; tree->setModel(model); tree->setRootIndex(model->index(QStringLiteral("/mnt")));
-    lay->addWidget(tree, 1);
-    auto *brow = new QHBoxLayout;
-    auto *attr = new QPushButton(QStringLiteral("设置属性"));
-    auto *acl = new QPushButton(QStringLiteral("设置 ACL"));
-    auto *del = new QPushButton(QStringLiteral("删除"));
-    auto *ren = new QPushButton(QStringLiteral("重命名"));
-    brow->addWidget(attr); brow->addWidget(acl); brow->addWidget(del); brow->addWidget(ren); lay->addLayout(brow);
-    auto *fmlog = makeLog(); fmlog->setMaximumHeight(120); lay->addWidget(fmlog);
+    lay->addWidget(pageHeader(QStringLiteral("文件管理器"),
+        QStringLiteral("原生 mount(2)/xattr 读写 NTFS。先挂载分区，再浏览/新建/改名/删除/改属性与 ACL。")));
 
+    auto *dev = new QComboBox; dev->setEditable(true); dev->setObjectName(QStringLiteral("fmDevice"));
+    for (const QString &d : bk::blockDevices()) dev->addItem(d);
+    dev->setToolTip(QStringLiteral("分区设备，如 /dev/sda3"));
+    auto *dir = new QLineEdit(QStringLiteral("/mnt/win")); dir->setObjectName(QStringLiteral("fmMountPoint"));
+    dir->setToolTip(QStringLiteral("挂载点目录"));
+    auto *mnt = actBtn(QStringLiteral("挂载"), QStringLiteral("mount(2) 挂载 NTFS 到挂载点"));
+    mnt->setObjectName(QStringLiteral("fmMount"));
+    auto *umnt = actBtn(QStringLiteral("卸载"), QStringLiteral("卸载挂载点"));
+    auto *mrow = new QHBoxLayout;
+    mrow->addWidget(new QLabel(QStringLiteral("分区"))); mrow->addWidget(dev, 1);
+    mrow->addWidget(new QLabel(QStringLiteral("挂载点"))); mrow->addWidget(dir, 1);
+    mrow->addWidget(mnt); mrow->addWidget(umnt);
+    auto *gMnt = group(QStringLiteral("挂载"));
+    gMnt->layout()->addLayout(mrow);
+    lay->addWidget(gMnt);
+
+    auto *model = new QFileSystemModel; model->setRootPath(QStringLiteral("/mnt"));
+    model->setNameFilters({QStringLiteral("*")});
+    model->setNameFilterDisables(false);
+    auto *tree = new QTreeView; tree->setObjectName(QStringLiteral("fmTree"));
+    tree->setModel(model); tree->setRootIndex(model->index(QStringLiteral("/mnt")));
+    tree->setSortingEnabled(true);
+    tree->setAlternatingRowColors(true);
+    tree->setSelectionMode(QAbstractItemView::SingleSelection);
+    tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    auto *pathBar = new QLineEdit; pathBar->setReadOnly(true); pathBar->setText(QStringLiteral("/mnt"));
+    auto *up = actBtn(QStringLiteral("上级"), QStringLiteral("回到上一级目录"));
+    auto *refresh = actBtn(QStringLiteral("刷新"), QStringLiteral("重新读取目录"));
+    auto *prow = new QHBoxLayout; prow->addWidget(new QLabel(QStringLiteral("当前"))); prow->addWidget(pathBar, 1); prow->addWidget(up); prow->addWidget(refresh);
+    auto *selInfo = new QLabel(QStringLiteral("未选择")); selInfo->setStyleSheet(QStringLiteral("color:#555;"));
+    auto *gBrowse = group(QStringLiteral("浏览"));
+    gBrowse->layout()->addLayout(prow);
+    gBrowse->layout()->addWidget(tree, 1);
+    gBrowse->layout()->addWidget(selInfo);
+    lay->addWidget(gBrowse, 1);
+
+    auto *newDir = actBtn(QStringLiteral("新建文件夹"), QStringLiteral("在当前目录新建文件夹"));
+    newDir->setObjectName(QStringLiteral("fmNewDir"));
+    auto *newFile = actBtn(QStringLiteral("新建文件"), QStringLiteral("在当前目录新建空文件"));
+    newFile->setObjectName(QStringLiteral("fmNewFile"));
+    auto *ren = actBtn(QStringLiteral("重命名"), QStringLiteral("重命名选中项"));
+    auto *attr = actBtn(QStringLiteral("DOS 属性"), QStringLiteral("只读/隐藏/系统/存档"));
+    auto *acl = actBtn(QStringLiteral("ACL"), QStringLiteral("Windows 安全描述符"));
+    auto *del = dangerBtn(QStringLiteral("删除"), QStringLiteral("删除选中项（目录递归），不可恢复"));
+    del->setObjectName(QStringLiteral("fmDelete"));
+    auto *brow = new QHBoxLayout;
+    brow->addWidget(newDir); brow->addWidget(newFile); brow->addWidget(ren);
+    brow->addWidget(attr); brow->addWidget(acl); brow->addStretch(); brow->addWidget(del);
+    auto *gAct = group(QStringLiteral("操作"));
+    gAct->layout()->addLayout(brow);
+    lay->addWidget(gAct);
+
+    auto *fmlog = makeLog(); fmlog->setObjectName(QStringLiteral("fmLog")); fmlog->setMaximumHeight(120);
+    lay->addWidget(fmlog);
+
+    auto gotoPath = [=](const QString &p) {
+        model->setRootPath(p); tree->setRootIndex(model->index(p)); pathBar->setText(p);
+    };
     connect(mnt, &QPushButton::clicked, page, [=]() {
         QString d = dev->currentText(), t = dir->text();
-        model->setRootPath(t); tree->setRootIndex(model->index(t));
+        QDir().mkpath(t);
+        gotoPath(t);
         async(fmlog, [=]() { return bk::fsMount(d, t); });
     });
     connect(umnt, &QPushButton::clicked, page, [=]() {
         QString t = dir->text();
         QString r = bk::fsUnmount(t);
         fmlog->appendPlainText(r);
-        if (r.startsWith("unmounted")) { model->setRootPath(QStringLiteral("/mnt")); tree->setRootIndex(model->index(QStringLiteral("/mnt"))); }
+        if (r.startsWith("unmounted")) gotoPath(QStringLiteral("/mnt"));
+    });
+    connect(tree, &QTreeView::doubleClicked, page, [=](const QModelIndex &ix) {
+        if (model->isDir(ix)) gotoPath(model->filePath(ix));
+    });
+    connect(up, &QPushButton::clicked, page, [=]() {
+        gotoPath(QFileInfo(pathBar->text()).dir().absolutePath());
+    });
+    connect(refresh, &QPushButton::clicked, page, [=]() { gotoPath(pathBar->text()); });
+    connect(tree, &QTreeView::clicked, page, [=](const QModelIndex &ix) {
+        QFileInfo fi(model->filePath(ix));
+        selInfo->setText(QStringLiteral("%1  ·  %2  ·  %3")
+            .arg(fi.fileName(), fi.isDir() ? QStringLiteral("目录") : humanSize(fi.size()),
+                 fi.lastModified().toString(QStringLiteral("yyyy-MM-dd hh:mm"))));
     });
     auto selected = [=]() { return model->filePath(tree->currentIndex()); };
-
+    auto curDir = [=]() {
+        QString s = selected();
+        if (!s.isEmpty() && QFileInfo(s).isDir()) return s;
+        return pathBar->text();
+    };
+    connect(newDir, &QPushButton::clicked, page, [=]() {
+        bool ok = false;
+        QString n = QInputDialog::getText(page, QStringLiteral("新建文件夹"), QStringLiteral("名称"), QLineEdit::Normal, QString(), &ok);
+        if (!ok || n.trimmed().isEmpty()) return;
+        QString p = QDir(curDir()).filePath(n.trimmed());
+        fmlog->appendPlainText(QDir().mkpath(p) ? "mkdir: " + p : "mkdir failed");
+        gotoPath(pathBar->text());
+    });
+    connect(newFile, &QPushButton::clicked, page, [=]() {
+        bool ok = false;
+        QString n = QInputDialog::getText(page, QStringLiteral("新建文件"), QStringLiteral("名称"), QLineEdit::Normal, QString(), &ok);
+        if (!ok || n.trimmed().isEmpty()) return;
+        QString p = QDir(curDir()).filePath(n.trimmed());
+        QFile f(p);
+        fmlog->appendPlainText(f.open(QIODevice::WriteOnly) ? "created: " + p : "create failed");
+        f.close();
+        gotoPath(pathBar->text());
+    });
     connect(attr, &QPushButton::clicked, page, [=]() {
         QString path = selected();
-        if (path.isEmpty()) { QMessageBox::warning(page, "提示", "先选择文件"); return; }
+        if (path.isEmpty()) { QMessageBox::warning(page, QStringLiteral("提示"), QStringLiteral("先选择文件")); return; }
         quint32 v = bk::fsAttrGet(path).toUInt();
         QDialog d(page); d.setWindowTitle(QStringLiteral("DOS 属性"));
         auto *dl = new QVBoxLayout(&d);
@@ -191,28 +423,30 @@ QWidget *MainWindow::buildFileManagerPage()
     });
     connect(del, &QPushButton::clicked, page, [=]() {
         QString path = selected();
-        if (path.isEmpty()) { QMessageBox::warning(page, "提示", "先选择文件"); return; }
-        if (QMessageBox::question(page, "确认删除", "删除 " + path + "（目录将递归删除）？") != QMessageBox::Yes) return;
+        if (path.isEmpty()) { QMessageBox::warning(page, QStringLiteral("提示"), QStringLiteral("先选择文件")); return; }
+        if (!confirm(page, QStringLiteral("确认删除"), QStringLiteral("删除 %1（目录将递归删除），不可恢复。继续？").arg(path))) return;
         QFileInfo fi(path);
         bool ok = fi.isDir() ? QDir(path).removeRecursively() : QFile::remove(path);
         fmlog->appendPlainText(ok ? "deleted: " + path : "delete failed (只读/权限/NTFS 占用)");
+        gotoPath(pathBar->text());
     });
     connect(ren, &QPushButton::clicked, page, [=]() {
         QString path = selected();
-        if (path.isEmpty()) { QMessageBox::warning(page, "提示", "先选择文件"); return; }
+        if (path.isEmpty()) { QMessageBox::warning(page, QStringLiteral("提示"), QStringLiteral("先选择文件")); return; }
         bool ok = false;
-        QString nn = QInputDialog::getText(page, "重命名", "新名称", QLineEdit::Normal, QFileInfo(path).fileName(), &ok);
+        QString nn = QInputDialog::getText(page, QStringLiteral("重命名"), QStringLiteral("新名称"), QLineEdit::Normal, QFileInfo(path).fileName(), &ok);
         if (!ok || nn.trimmed().isEmpty()) return;
         QString target = QFileInfo(path).dir().filePath(nn.trimmed());
         fmlog->appendPlainText(QDir().rename(path, target) ? "renamed: " + target : "rename failed");
+        gotoPath(pathBar->text());
     });
     connect(acl, &QPushButton::clicked, page, [=]() {
         QString path = selected();
-        if (path.isEmpty()) { QMessageBox::warning(page, "提示", "先选择文件"); return; }
+        if (path.isEmpty()) { QMessageBox::warning(page, QStringLiteral("提示"), QStringLiteral("先选择文件")); return; }
         QString hex = bk::fsAclGet(path);
         QDialog d(page); d.setWindowTitle(QStringLiteral("Windows ACL (安全描述符 hex)"));
         auto *dl = new QVBoxLayout(&d);
-        auto *te = new QPlainTextEdit(hex); dl->addWidget(te);
+        auto *te = new QPlainTextEdit(hex); te->setFont(monoFont()); dl->addWidget(te);
         auto *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel); dl->addWidget(bb);
         connect(bb, &QDialogButtonBox::accepted, &d, &QDialog::accept);
         connect(bb, &QDialogButtonBox::rejected, &d, &QDialog::reject);
@@ -225,52 +459,109 @@ QWidget *MainWindow::buildFileManagerPage()
 QWidget *MainWindow::buildDiskPage()
 {
     auto *page = new QWidget; auto *lay = new QVBoxLayout(page);
-    auto *h = new QLabel(QStringLiteral("磁盘管理 (ioctl 原生)")); h->setFont(titleFont()); lay->addWidget(h);
-    auto *log = makeLog();
-    auto *refresh = new QPushButton(QStringLiteral("刷新磁盘列表")); lay->addWidget(refresh);
-    connect(refresh, &QPushButton::clicked, page, [=]() { log->appendPlainText(bk::diskList()); });
+    lay->addWidget(pageHeader(QStringLiteral("磁盘管理"),
+        QStringLiteral("ioctl 原生：枚举 / 建 GPT 分区 / 擦除。擦除与重建分区表会销毁数据，务必确认目标设备。")));
+    auto *bar = new QProgressBar; bar->hide(); bar->setTextVisible(false); bar->setMaximumHeight(6);
+    auto *log = makeLog(); log->setObjectName(QStringLiteral("diskLog"));
 
-    auto *pform = new QFormLayout;
-    auto *pdisk = new QComboBox; pdisk->setEditable(true);
+    auto *table = new QTableWidget(0, 4); table->setObjectName(QStringLiteral("diskTable"));
+    table->setHorizontalHeaderLabels({QStringLiteral("设备"), QStringLiteral("容量"), QStringLiteral("型号"), QStringLiteral("分区数")});
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setAlternatingRowColors(true);
+    table->setMinimumHeight(140);
+    auto *refresh = actBtn(QStringLiteral("刷新磁盘列表"), QStringLiteral("重新枚举 /sys/block"));
+    refresh->setObjectName(QStringLiteral("diskRefresh"));
+    auto *gList = group(QStringLiteral("磁盘列表"));
+    auto *lrow = new QHBoxLayout; lrow->addStretch(); lrow->addWidget(refresh);
+    gList->layout()->addLayout(lrow);
+    gList->layout()->addWidget(table);
+    lay->addWidget(gList);
+
+    auto fillTable = [=]() {
+        table->setRowCount(0);
+        for (const QString &dev : bk::blockDevices()) {
+            QString name = QFileInfo(dev).fileName();
+            quint64 sectors = 0;
+            QFile sf(QStringLiteral("/sys/block/%1/size").arg(name));
+            if (sf.open(QIODevice::ReadOnly)) sectors = QString::fromLatin1(sf.readAll()).trimmed().toULongLong();
+            QString model;
+            QFile mf(QStringLiteral("/sys/block/%1/device/model").arg(name));
+            if (mf.open(QIODevice::ReadOnly)) model = QString::fromLatin1(mf.readAll()).trimmed();
+            QDir pd(QStringLiteral("/sys/block/%1").arg(name));
+            int np = 0;
+            for (const QString &e : pd.entryList(QDir::Dirs | QDir::NoDotAndDotDot))
+                if (e.startsWith(name)) np++;
+            int r = table->rowCount(); table->insertRow(r);
+            table->setItem(r, 0, new QTableWidgetItem(dev));
+            table->setItem(r, 1, new QTableWidgetItem(humanSize(sectors * 512)));
+            table->setItem(r, 2, new QTableWidgetItem(model));
+            table->setItem(r, 3, new QTableWidgetItem(QString::number(np)));
+        }
+    };
+    connect(refresh, &QPushButton::clicked, page, [=]() { fillTable(); });
+    fillTable();
+
+    auto *pdisk = new QComboBox; pdisk->setEditable(true); pdisk->setObjectName(QStringLiteral("diskPartDev"));
     pdisk->addItem(QStringLiteral("— 选择磁盘 —"));
     for (const QString &d : bk::blockDevices()) pdisk->addItem(d);
-    auto *pnum = new QSpinBox; pnum->setMinimum(1);
+    auto *pnum = new QSpinBox; pnum->setMinimum(1); pnum->setMaximum(128);
     auto *pstart = new QSpinBox; pstart->setMaximum(2000000000); pstart->setValue(2048);
     auto *pend = new QSpinBox; pend->setMaximum(2000000000); pend->setValue(2097151);
-    auto *pbtn = new QPushButton(QStringLiteral("创建 GPT 分区(扇区精确)"));
-    pform->addRow(QStringLiteral("磁盘"), pdisk); pform->addRow(QStringLiteral("分区号"), pnum);
-    pform->addRow(QStringLiteral("起始扇区"), pstart); pform->addRow(QStringLiteral("结束扇区"), pend);
-    pform->addRow(pbtn); lay->addLayout(pform);
+    auto *pbtn = dangerBtn(QStringLiteral("创建 GPT 分区"), QStringLiteral("覆盖分区表！仅在空盘或确认可销毁时使用"));
+    pbtn->setObjectName(QStringLiteral("diskPartBtn"));
+    auto *gPart = group(QStringLiteral("新建 GPT 分区（扇区精确）"));
+    auto *fp = new QFormLayout;
+    fp->addRow(QStringLiteral("目标磁盘"), pdisk);
+    fp->addRow(QStringLiteral("分区号"), pnum);
+    fp->addRow(QStringLiteral("起始扇区"), pstart);
+    fp->addRow(QStringLiteral("结束扇区"), pend);
+    auto *prow = new QHBoxLayout; prow->addStretch(); prow->addWidget(pbtn);
+    fp->addRow(prow);
+    gPart->layout()->addLayout(fp);
+    lay->addWidget(gPart);
     connect(pbtn, &QPushButton::clicked, page, [=]() {
         QString d = pdisk->currentText(); int n = pnum->value(); quint64 s = pstart->value(), e = pend->value();
-        if (d.startsWith(QStringLiteral("—")) || d.isEmpty()) { post(log, QStringLiteral("先选择目标磁盘")); return; }
-        if (QMessageBox::question(page, QStringLiteral("重建 GPT"),
-              QStringLiteral("将在 %1 新建 GPT 并创建分区 %2（扇区 %3-%4），现有分区表会被覆盖，确认？").arg(d).arg(n).arg(s).arg(e)) != QMessageBox::Yes) return;
-        async(log, [=]() { return bk::diskPartition(d, n, s, e); });
+        if (d.startsWith(QStringLiteral("—")) || d.isEmpty()) { statusBar()->showMessage(QStringLiteral("先选择目标磁盘"), 5000); return; }
+        if (e <= s) { statusBar()->showMessage(QStringLiteral("结束扇区必须大于起始扇区"), 5000); return; }
+        if (!confirm(page, QStringLiteral("重建 GPT"),
+              QStringLiteral("将在 %1 新建 GPT 并创建分区 %2（扇区 %3-%4）。现有分区表会被覆盖，数据丢失。继续？").arg(d).arg(n).arg(s).arg(e))) return;
+        async(log, [=]() { return bk::diskPartition(d, n, s, e); }, bar, pbtn);
     });
 
-    auto *erow = new QHBoxLayout;
-    auto *edev = new QComboBox; edev->setEditable(true);
+    auto *edev = new QComboBox; edev->setEditable(true); edev->setObjectName(QStringLiteral("diskEraseDev"));
     edev->addItem(QStringLiteral("— 选择擦除目标 —"));
     for (const QString &d : bk::blockDevices()) edev->addItem(d);
-    auto *emethod = new QComboBox; emethod->addItems({"NVMe block-erase", "NVMe crypto-erase", "HDD 填零(BLKZEROOUT)", "SSD TRIM(BLKDISCARD)"});
-    auto *ebtn = new QPushButton(QStringLiteral("执行擦除"));
-    erow->addWidget(edev); erow->addWidget(emethod); erow->addWidget(ebtn); lay->addLayout(erow);
-    lay->addWidget(log, 1);
+    auto *emethod = new QComboBox; edev->setToolTip(QStringLiteral("整盘擦除目标"));
+    emethod->addItems({QStringLiteral("HDD 填零 (BLKZEROOUT)"), QStringLiteral("SSD TRIM (BLKDISCARD)"),
+                       QStringLiteral("NVMe block-erase"), QStringLiteral("NVMe crypto-erase")});
+    auto *ebtn = dangerBtn(QStringLiteral("执行擦除"), QStringLiteral("整盘数据不可恢复"));
+    ebtn->setObjectName(QStringLiteral("diskEraseBtn"));
+    auto *gErase = group(QStringLiteral("整盘擦除"));
+    auto *fe = new QFormLayout;
+    fe->addRow(QStringLiteral("目标设备"), edev);
+    fe->addRow(QStringLiteral("方式"), emethod);
+    auto *erow = new QHBoxLayout; erow->addStretch(); erow->addWidget(ebtn);
+    fe->addRow(erow);
+    gErase->layout()->addLayout(fe);
+    lay->addWidget(gErase);
+    lay->addWidget(bar); lay->addWidget(log, 1);
     connect(ebtn, &QPushButton::clicked, page, [=]() {
         QString d = edev->currentText();
-        if (d.startsWith(QStringLiteral("—")) || d.isEmpty()) { post(log, QStringLiteral("先选择擦除目标设备")); return; }
-        if (QMessageBox::question(page, QStringLiteral("危险"),
-              QStringLiteral("将擦除 %1，数据不可恢复，确认？").arg(d)) != QMessageBox::Yes) return;
+        if (d.startsWith(QStringLiteral("—")) || d.isEmpty()) { statusBar()->showMessage(QStringLiteral("先选择擦除目标设备"), 5000); return; }
+        if (!confirm(page, QStringLiteral("危险：整盘擦除"),
+              QStringLiteral("将擦除 %1（%2），全部数据不可恢复。继续？").arg(d, emethod->currentText()))) return;
         int m = emethod->currentIndex();
         async(log, [=]() {
             switch (m) {
-            case 0: return bk::nvmeSanitize(d, 2);
-            case 1: return bk::nvmeSanitize(d, 4);
-            case 2: return bk::diskZero(d);
-            default: return bk::diskTrim(d);
+            case 0: return bk::diskZero(d);
+            case 1: return bk::diskTrim(d);
+            case 2: return bk::nvmeSanitize(d, 2);
+            default: return bk::nvmeSanitize(d, 4);
             }
-        });
+        }, bar, ebtn);
     });
     return page;
 }
@@ -278,50 +569,66 @@ QWidget *MainWindow::buildDiskPage()
 QWidget *MainWindow::buildBcdPage()
 {
     auto *page = new QWidget; auto *lay = new QVBoxLayout(page);
-    auto *h = new QLabel(QStringLiteral("Windows BCD 引导 (libhivex 原生读写)")); h->setFont(titleFont()); lay->addWidget(h);
-    auto *file = new QLineEdit; file->setPlaceholderText(QStringLiteral("BCD 文件路径"));
-    file->setText(QStringLiteral("/mnt/win/Windows/System32/config/BCD"));
-    auto *findBtn = new QPushButton(QStringLiteral("自动查找"));
-    auto *browseBtn = new QPushButton(QStringLiteral("浏览…"));
-    auto *frow = new QHBoxLayout; frow->addWidget(file); frow->addWidget(browseBtn); frow->addWidget(findBtn);
-    auto *log = makeLog();
-    connect(findBtn, &QPushButton::clicked, page, [=]() {
-        const QStringList cands = {"/mnt/win/BCD", "/mnt/win/Windows/System32/config/BCD", "/mnt/win/Boot/BCD"};
-        for (const QString &c : cands) {
-            if (QFile::exists(c)) { file->setText(c); post(log, QString("found: ") + c); return; }
-        }
-        post(log, QStringLiteral("未找到 BCD（先挂载 Windows 分区）"));
-    });
-    auto *exp = new QPushButton(QStringLiteral("导出/读取"));
-    auto *cre = new QPushButton(QStringLiteral("创建 BCD(已有 hive 基础上补对象)"));
-    auto *root = new QLineEdit; root->setText(QStringLiteral("\\Windows"));
-    auto *label = new QLineEdit; label->setText("Windows");
-    auto *listBtn = new QPushButton(QStringLiteral("列出对象 / 元素"));
+    lay->addWidget(pageHeader(QStringLiteral("Windows BCD 引导"),
+        QStringLiteral("libhivex 原生读写 hive。先定位 BCD 文件，列出对象/元素后可编辑；创建仅在已有 hive 上补骨架。")));
+
+    auto *file = new QLineEdit(QStringLiteral("/mnt/win/Windows/System32/config/BCD"));
+    file->setObjectName(QStringLiteral("bcdFile"));
+    file->setPlaceholderText(QStringLiteral("BCD 文件路径"));
+    auto *browseBtn = actBtn(QStringLiteral("浏览…"), QStringLiteral("选择 BCD 文件"));
+    auto *findBtn = actBtn(QStringLiteral("自动查找"), QStringLiteral("在常见位置搜索 BCD"));
+    auto *gFile = group(QStringLiteral("BCD 文件"));
+    auto *frow = new QHBoxLayout; frow->addWidget(file, 1); frow->addWidget(browseBtn); frow->addWidget(findBtn);
+    gFile->layout()->addLayout(frow);
+    lay->addWidget(gFile);
 
     auto *obj = new QComboBox; obj->setEditable(true); obj->setInsertPolicy(QComboBox::NoInsert);
-    obj->lineEdit()->setPlaceholderText(QStringLiteral("对象 GUID，如 {9dea862c-5cdd-4e70-acc1-f32b344d4795}"));
+    obj->setObjectName(QStringLiteral("bcdObj"));
+    obj->lineEdit()->setPlaceholderText(QStringLiteral("对象 GUID"));
     auto *elem = new QComboBox; elem->setEditable(true); elem->setInsertPolicy(QComboBox::NoInsert);
+    elem->setObjectName(QStringLiteral("bcdElem"));
     elem->lineEdit()->setPlaceholderText(QStringLiteral("元素 ID，如 12000002"));
-    auto *type = new QComboBox;
+    auto *type = new QComboBox; type->setObjectName(QStringLiteral("bcdType"));
     type->addItem("REG_SZ", int(hive_t_REG_SZ));
     type->addItem("REG_BINARY", int(hive_t_REG_BINARY));
     type->addItem("REG_DWORD", int(hive_t_REG_DWORD));
     type->addItem("REG_MULTI_SZ", int(hive_t_REG_MULTI_SZ));
-    auto *val = new QPlainTextEdit; val->setMaximumHeight(90);
-    val->setPlaceholderText(QStringLiteral("元素值：字符串直接填；二进制填十六进制；DWORD 填十进制或 0x..."));
+    auto *val = new QPlainTextEdit; val->setObjectName(QStringLiteral("bcdVal"));
+    val->setMaximumHeight(80); val->setFont(monoFont());
+    val->setPlaceholderText(QStringLiteral("元素值：字符串直接填；二进制填 hex；DWORD 填十进制或 0x…"));
+    auto *listBtn = actBtn(QStringLiteral("列出对象/元素"), QStringLiteral("读取 hive 结构"));
+    listBtn->setObjectName(QStringLiteral("bcdList"));
+    auto *getBtn = actBtn(QStringLiteral("读取元素"), QStringLiteral("读选中元素到值框"));
+    getBtn->setObjectName(QStringLiteral("bcdGet"));
+    auto *setBtn = actBtn(QStringLiteral("写入元素"), QStringLiteral("把值框写回 hive"));
+    setBtn->setObjectName(QStringLiteral("bcdSet"));
+    auto *delBtn = dangerBtn(QStringLiteral("删除元素"), QStringLiteral("从 hive 删除元素"));
+    delBtn->setObjectName(QStringLiteral("bcdDel"));
+    auto *gEdit = group(QStringLiteral("对象 / 元素编辑"));
+    auto *fe = new QFormLayout;
+    fe->addRow(QStringLiteral("对象 GUID"), obj);
+    fe->addRow(QStringLiteral("元素 ID"), elem);
+    fe->addRow(QStringLiteral("类型"), type);
+    fe->addRow(QStringLiteral("值"), val);
+    auto *erow = new QHBoxLayout; erow->addWidget(listBtn); erow->addWidget(getBtn); erow->addWidget(setBtn); erow->addStretch(); erow->addWidget(delBtn);
+    fe->addRow(erow);
+    gEdit->layout()->addLayout(fe);
+    lay->addWidget(gEdit);
 
-    auto *row1 = new QHBoxLayout; row1->addWidget(new QLabel("对象")); row1->addWidget(obj, 1);
-    row1->addWidget(new QLabel("元素")); row1->addWidget(elem);
-    row1->addWidget(type);
-    auto *row2 = new QHBoxLayout;
-    auto *getBtn = new QPushButton(QStringLiteral("读取元素"));
-    auto *setBtn = new QPushButton(QStringLiteral("写入元素"));
-    auto *delBtn = new QPushButton(QStringLiteral("删除元素"));
-    row2->addWidget(getBtn); row2->addWidget(setBtn); row2->addWidget(delBtn);
+    auto *root = new QLineEdit(QStringLiteral("\\Windows")); root->setObjectName(QStringLiteral("bcdRoot"));
+    auto *label = new QLineEdit(QStringLiteral("Windows")); label->setObjectName(QStringLiteral("bcdLabel"));
+    auto *cre = actBtn(QStringLiteral("创建/补全 BCD 骨架"), QStringLiteral("在已有 hive 上补 Boot Manager / OS Loader"));
+    cre->setObjectName(QStringLiteral("bcdCreate"));
+    auto *gCre = group(QStringLiteral("创建（best-effort 骨架）"));
+    auto *fc = new QFormLayout;
+    fc->addRow(QStringLiteral("Windows 根"), root);
+    fc->addRow(QStringLiteral("启动标签"), label);
+    auto *crow = new QHBoxLayout; crow->addStretch(); crow->addWidget(cre);
+    fc->addRow(crow);
+    gCre->layout()->addLayout(fc);
+    lay->addWidget(gCre);
 
-    lay->addLayout(frow); lay->addWidget(exp); lay->addWidget(listBtn);
-    lay->addWidget(root); lay->addWidget(label); lay->addWidget(cre);
-    lay->addLayout(row1); lay->addWidget(val); lay->addLayout(row2);
+    auto *log = makeLog(); log->setObjectName(QStringLiteral("bcdLog"));
     lay->addWidget(log, 1);
 
     auto refreshElements = [=]() {
@@ -335,8 +642,11 @@ QWidget *MainWindow::buildBcdPage()
         QString f = QFileDialog::getOpenFileName(page, QStringLiteral("选择 BCD"), QStringLiteral("/mnt/win"), QStringLiteral("BCD (*.BCD);;所有文件 (*)"));
         if (!f.isEmpty()) file->setText(f);
     });
-    connect(exp, &QPushButton::clicked, page, [=]() {
-        QString f = file->text().trimmed(); async(log, [=]() { return bk::bcdExport(f); });
+    connect(findBtn, &QPushButton::clicked, page, [=]() {
+        const QStringList cands = {"/mnt/win/BCD", "/mnt/win/Windows/System32/config/BCD", "/mnt/win/Boot/BCD"};
+        for (const QString &c : cands)
+            if (QFile::exists(c)) { file->setText(c); post(log, QString("found: ") + c); return; }
+        post(log, QStringLiteral("未找到 BCD（先挂载 Windows 分区）"));
     });
     connect(listBtn, &QPushButton::clicked, page, [=]() {
         QString f = file->text().trimmed();
@@ -348,8 +658,7 @@ QWidget *MainWindow::buildBcdPage()
             if (m.hasMatch()) gs << m.captured(0);
         }
         QString cur = obj->currentText();
-        obj->clear();
-        obj->addItems(gs);
+        obj->clear(); obj->addItems(gs);
         if (!cur.isEmpty()) obj->setEditText(cur);
         else if (!gs.isEmpty()) obj->setCurrentIndex(0);
         refreshElements();
@@ -357,6 +666,7 @@ QWidget *MainWindow::buildBcdPage()
     connect(obj, &QComboBox::currentTextChanged, page, [=]() { refreshElements(); });
     connect(cre, &QPushButton::clicked, page, [=]() {
         QString f = file->text().trimmed(), r = root->text(), l = label->text();
+        if (!QFile::exists(f)) { post(log, QStringLiteral("BCD 文件不存在（创建需已有 hive 作底）: ") + f); return; }
         async(log, [=]() { return bk::bcdCreate(f, l, r); });
     });
     connect(getBtn, &QPushButton::clicked, page, [=]() {
@@ -385,7 +695,7 @@ QWidget *MainWindow::buildBcdPage()
     connect(delBtn, &QPushButton::clicked, page, [=]() {
         QString f = file->text().trimmed(), g = obj->currentText().trimmed(), e = elem->currentText().trimmed();
         if (f.isEmpty() || g.isEmpty() || e.isEmpty()) { log->appendPlainText("文件 / GUID / 元素 ID 不能为空"); return; }
-        if (QMessageBox::question(page, QStringLiteral("删除元素"), QStringLiteral("确认删除 %1 的 %2 元素？").arg(g, e)) != QMessageBox::Yes) return;
+        if (!confirm(page, QStringLiteral("删除元素"), QStringLiteral("确认删除 %1 的 %2 元素？").arg(g, e))) return;
         async(log, [=]() { return bk::bcdDeleteElement(f, g, e); });
     });
     return page;
@@ -394,132 +704,215 @@ QWidget *MainWindow::buildBcdPage()
 QWidget *MainWindow::buildUefiPage()
 {
     auto *page = new QWidget; auto *lay = new QVBoxLayout(page);
-    auto *h = new QLabel(QStringLiteral("UEFI 启动项 / 驱动项 (efivarfs 原生)")); h->setFont(titleFont()); lay->addWidget(h);
-    auto *log = makeLog();
-    auto *adesc = new QLineEdit; adesc->setPlaceholderText(QStringLiteral("新启动项描述"));
-    auto *adev = new QLineEdit; adev->setPlaceholderText(QStringLiteral("EFI 设备路径 hex (如 01041400...)"));
-    auto *add = new QPushButton(QStringLiteral("添加为启动项 Boot####"));
-    auto *addDrv = new QPushButton(QStringLiteral("添加为驱动项 Driver####"));
+    lay->addWidget(pageHeader(QStringLiteral("UEFI 启动项 / 驱动项"),
+        QStringLiteral("efivarfs 原生读写 Boot####/Driver####/*Order。仅在 UEFI 启动时可用；BIOS 启动无 efivarfs。")));
+    auto *log = makeLog(); log->setObjectName(QStringLiteral("uefiLog"));
+
+    auto *table = new QTableWidget(0, 3); table->setObjectName(QStringLiteral("uefiTable"));
+    table->setHorizontalHeaderLabels({QStringLiteral("编号"), QStringLiteral("描述"), QStringLiteral("设备路径(hex)")});
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setAlternatingRowColors(true);
+    table->setMinimumHeight(140);
+    auto *list = actBtn(QStringLiteral("刷新 Boot 列表"), QStringLiteral("读 efivarfs Boot####"));
+    list->setObjectName(QStringLiteral("uefiRefresh"));
+    auto *drv = actBtn(QStringLiteral("Driver 列表"), QStringLiteral("读 Driver####"));
+    auto *gList = group(QStringLiteral("当前启动项"));
+    auto *lrow = new QHBoxLayout; lrow->addWidget(list); lrow->addWidget(drv); lrow->addStretch();
+    gList->layout()->addLayout(lrow);
+    gList->layout()->addWidget(table);
+    lay->addWidget(gList);
+
+    auto fillTable = [=]() {
+        table->setRowCount(0);
+        const QString txt = bk::uefiList();
+        QString curNum, curDesc, curDp;
+        auto flush = [&]() {
+            if (curNum.isEmpty()) return;
+            int r = table->rowCount(); table->insertRow(r);
+            table->setItem(r, 0, new QTableWidgetItem(curNum));
+            table->setItem(r, 1, new QTableWidgetItem(curDesc));
+            table->setItem(r, 2, new QTableWidgetItem(curDp));
+            curNum.clear(); curDesc.clear(); curDp.clear();
+        };
+        for (const QString &line : txt.split('\n')) {
+            if (line.startsWith(QStringLiteral("Boot"))) {
+                flush();
+                curNum = line.left(8);
+                curDesc = line.mid(8).trimmed();
+            } else if (line.trimmed().startsWith(QStringLiteral("dp:"))) {
+                curDp = line.trimmed().mid(3).trimmed();
+            }
+        }
+        flush();
+    };
+    connect(list, &QPushButton::clicked, page, [=]() { fillTable(); });
+    connect(drv, &QPushButton::clicked, page, [=]() { post(log, bk::uefiDrvList()); });
+    fillTable();
+
+    auto *order = new QLineEdit; order->setObjectName(QStringLiteral("uefiOrder"));
+    order->setPlaceholderText(QStringLiteral("如 0001,0000"));
+    auto *setorder = actBtn(QStringLiteral("设置 BootOrder"), QStringLiteral("覆盖启动顺序"));
+    setorder->setObjectName(QStringLiteral("uefiSetOrder"));
+    auto *setDrvOrder = actBtn(QStringLiteral("设置 DriverOrder"), QStringLiteral("覆盖驱动顺序"));
+    auto *dorder = actBtn(QStringLiteral("读 DriverOrder"), QStringLiteral("读当前驱动顺序"));
+    auto *gOrder = group(QStringLiteral("启动顺序"));
+    auto *fo = new QFormLayout;
+    auto *orow = new QHBoxLayout; orow->addWidget(order, 1); orow->addWidget(setorder); orow->addWidget(setDrvOrder); orow->addWidget(dorder);
+    fo->addRow(QStringLiteral("Order CSV"), orow);
+    gOrder->layout()->addLayout(fo);
+    lay->addWidget(gOrder);
+
     auto *esp = new QComboBox; esp->setEditable(true);
     for (const QString &d : bk::blockDevices()) esp->addItem(d);
-    auto *efi = new QLineEdit; efi->setPlaceholderText(QStringLiteral("ESP 内路径，如 \\EFI\\Microsoft\\Boot\\bootmgfw.efi"));
-    auto *gen = new QPushButton(QStringLiteral("生成设备路径"));
-    auto *grow = new QHBoxLayout; grow->addWidget(new QLabel(QStringLiteral("ESP 分区"))); grow->addWidget(esp);
-    grow->addWidget(new QLabel(QStringLiteral("EFI 文件"))); grow->addWidget(efi, 1); grow->addWidget(gen);
-    lay->addLayout(grow);
+    auto *efi = new QLineEdit; efi->setPlaceholderText(QStringLiteral("\\EFI\\Microsoft\\Boot\\bootmgfw.efi"));
+    auto *gen = actBtn(QStringLiteral("生成设备路径"), QStringLiteral("由 ESP 分区+EFI 文件生成 hex"));
+    auto *adesc = new QLineEdit; adesc->setObjectName(QStringLiteral("uefiDesc"));
+    adesc->setPlaceholderText(QStringLiteral("新启动项描述"));
+    auto *adev = new QLineEdit; adev->setObjectName(QStringLiteral("uefiDevPath"));
+    adev->setPlaceholderText(QStringLiteral("EFI 设备路径 hex"));
+    auto *add = actBtn(QStringLiteral("添加启动项"), QStringLiteral("写 Boot####"));
+    add->setObjectName(QStringLiteral("uefiAdd"));
+    auto *addDrv = actBtn(QStringLiteral("添加驱动项"), QStringLiteral("写 Driver####"));
+    auto *gAdd = group(QStringLiteral("添加"));
+    auto *fa = new QFormLayout;
+    auto *grow = new QHBoxLayout; grow->addWidget(esp, 1); grow->addWidget(efi, 2); grow->addWidget(gen);
+    fa->addRow(QStringLiteral("ESP + 文件"), grow);
+    fa->addRow(QStringLiteral("描述"), adesc);
+    fa->addRow(QStringLiteral("设备路径"), adev);
+    auto *arow = new QHBoxLayout; arow->addStretch(); arow->addWidget(add); arow->addWidget(addDrv);
+    fa->addRow(arow);
+    gAdd->layout()->addLayout(fa);
+    lay->addWidget(gAdd);
+
+    auto *dnum = new QLineEdit; dnum->setObjectName(QStringLiteral("uefiNum"));
+    dnum->setPlaceholderText(QStringLiteral("Boot0001 / 0001"));
+    auto *del = dangerBtn(QStringLiteral("删除启动项"), QStringLiteral("删除 Boot#### 并从 BootOrder 移除"));
+    del->setObjectName(QStringLiteral("uefiDel"));
+    auto *delDrv = dangerBtn(QStringLiteral("删除驱动项"), QStringLiteral("删除 Driver####"));
+    auto *gDel = group(QStringLiteral("删除"));
+    auto *fd = new QFormLayout;
+    auto *drow = new QHBoxLayout; drow->addWidget(dnum, 1); drow->addWidget(del); drow->addWidget(delDrv);
+    fd->addRow(QStringLiteral("编号"), drow);
+    gDel->layout()->addLayout(fd);
+    lay->addWidget(gDel);
+
+    auto *espDir = new QLineEdit(QStringLiteral("/mnt/esp"));
+    auto *winDir = new QLineEdit(QStringLiteral("/mnt/win"));
+    auto *repair = actBtn(QStringLiteral("修复 Windows UEFI 引导文件"), QStringLiteral("向 ESP 补 bootmgfw.efi 等"));
+    auto *gRep = group(QStringLiteral("引导修复"));
+    auto *fr = new QFormLayout;
+    fr->addRow(QStringLiteral("ESP 挂载点"), espDir);
+    fr->addRow(QStringLiteral("Windows 挂载点"), winDir);
+    auto *rrow = new QHBoxLayout; rrow->addStretch(); rrow->addWidget(repair);
+    fr->addRow(rrow);
+    gRep->layout()->addLayout(fr);
+    lay->addWidget(gRep);
+
+    lay->addWidget(log, 1);
+
     connect(gen, &QPushButton::clicked, page, [=]() {
         QString hex = bk::uefiDevicePath(esp->currentText(), efi->text());
         if (hex.startsWith(QStringLiteral("error:"))) { log->appendPlainText(hex); return; }
         adev->setText(hex);
         log->appendPlainText(QString("device path: %1 bytes").arg(hex.size() / 2));
     });
-    auto *list = new QPushButton(QStringLiteral("刷新 Boot 列表"));
-    auto *drv = new QPushButton(QStringLiteral("Driver 列表"));
-    auto *dorder = new QPushButton(QStringLiteral("读 DriverOrder"));
-    auto *repair = new QPushButton(QStringLiteral("修复 Windows UEFI 引导文件"));
-    lay->addWidget(list); lay->addWidget(drv); lay->addWidget(dorder); lay->addWidget(repair);
     connect(repair, &QPushButton::clicked, page, [=]() {
-        QString espDir = QInputDialog::getText(page, QStringLiteral("ESP 挂载点"), QStringLiteral("ESP 分区挂载点"), QLineEdit::Normal, "/mnt/esp");
-        QString winDir = QInputDialog::getText(page, QStringLiteral("Windows 挂载点"), QStringLiteral("Windows 分区挂载点"), QLineEdit::Normal, "/mnt/win");
-        if (espDir.isEmpty() || winDir.isEmpty()) return;
-        log->appendPlainText(bk::windowsBootRepair(espDir, winDir));
+        if (!confirm(page, QStringLiteral("修复引导"), QStringLiteral("向 %1 写入 Windows 引导文件（源 %2）。继续？").arg(espDir->text(), winDir->text()))) return;
+        async(log, [=]() { return bk::windowsBootRepair(espDir->text(), winDir->text()); });
     });
-    connect(list, &QPushButton::clicked, page, [=]() { log->appendPlainText(bk::uefiList()); });
-    connect(drv, &QPushButton::clicked, page, [=]() { log->appendPlainText(bk::uefiDrvList()); });
-    connect(dorder, &QPushButton::clicked, page, [=]() { log->appendPlainText(bk::uefiDrvOrder()); });
-    auto *drow = new QHBoxLayout;
-    auto *dnum = new QLineEdit; dnum->setPlaceholderText(QStringLiteral("Boot0001 / Driver0001 或纯编号"));
-    auto *del = new QPushButton(QStringLiteral("删除启动项"));
-    auto *delDrv = new QPushButton(QStringLiteral("删除驱动项"));
-    auto *order = new QLineEdit; order->setPlaceholderText(QStringLiteral("Order 如 0001,0000"));
-    auto *setorder = new QPushButton(QStringLiteral("设置 BootOrder"));
-    auto *setDrvOrder = new QPushButton(QStringLiteral("设置 DriverOrder"));
-    drow->addWidget(dnum); drow->addWidget(del); drow->addWidget(delDrv);
-    drow->addWidget(order, 1); drow->addWidget(setorder); drow->addWidget(setDrvOrder);
-    lay->addLayout(drow);
-    auto *arow = new QHBoxLayout;
-    arow->addWidget(adesc); arow->addWidget(adev, 1); arow->addWidget(add); arow->addWidget(addDrv);
-    lay->addLayout(arow); lay->addWidget(log, 1);
     connect(add, &QPushButton::clicked, page, [=]() {
+        if (adesc->text().trimmed().isEmpty() || adev->text().trimmed().isEmpty()) { log->appendPlainText("描述与设备路径不能为空"); return; }
         log->appendPlainText(bk::uefiAdd(adesc->text(), adev->text()));
-        log->appendPlainText(bk::uefiList());
+        fillTable();
     });
     connect(addDrv, &QPushButton::clicked, page, [=]() {
         log->appendPlainText(bk::uefiAddDriver(adesc->text(), adev->text()));
         log->appendPlainText(bk::uefiDrvList());
     });
     connect(del, &QPushButton::clicked, page, [=]() {
-        if (QMessageBox::question(page, QStringLiteral("删除启动项"), QStringLiteral("确认删除 UEFI 启动项？")) != QMessageBox::Yes) return;
+        if (!confirm(page, QStringLiteral("删除启动项"), QStringLiteral("确认删除 %1？可能影响系统启动。").arg(dnum->text()))) return;
         log->appendPlainText(bk::uefiDel(dnum->text()));
-        log->appendPlainText(bk::uefiList());
+        fillTable();
     });
     connect(delDrv, &QPushButton::clicked, page, [=]() {
-        if (QMessageBox::question(page, QStringLiteral("删除驱动项"), QStringLiteral("确认删除 UEFI 驱动项？")) != QMessageBox::Yes) return;
+        if (!confirm(page, QStringLiteral("删除驱动项"), QStringLiteral("确认删除驱动项 %1？").arg(dnum->text()))) return;
         log->appendPlainText(bk::uefiDelDriver(dnum->text()));
-        log->appendPlainText(bk::uefiDrvList());
     });
     connect(setorder, &QPushButton::clicked, page, [=]() {
+        if (!confirm(page, QStringLiteral("设置 BootOrder"), QStringLiteral("覆盖启动顺序为 %1？错误的顺序可能导致无法启动。").arg(order->text()))) return;
         log->appendPlainText(bk::uefiSetOrder(order->text()));
-        log->appendPlainText(bk::uefiList());
+        fillTable();
     });
     connect(setDrvOrder, &QPushButton::clicked, page, [=]() {
         log->appendPlainText(bk::uefiSetDriverOrder(order->text()));
-        log->appendPlainText(bk::uefiDrvList());
     });
+    connect(dorder, &QPushButton::clicked, page, [=]() { log->appendPlainText(bk::uefiDrvOrder()); });
     return page;
 }
 
 QWidget *MainWindow::buildBitLockerPage()
 {
-    auto *page = new QWidget;
-    auto *lay = new QVBoxLayout(page);
-    auto *h = new QLabel(QStringLiteral("BitLocker 解密 (libbde 原生库, 恢复密码解锁)"));
-    h->setFont(titleFont());
-    lay->addWidget(h);
+    auto *page = new QWidget; auto *lay = new QVBoxLayout(page);
+    lay->addWidget(pageHeader(QStringLiteral("BitLocker 解密"),
+        QStringLiteral("libbde 原生库，用 48 位恢复密码解锁并导出明文镜像，再 loop 挂载浏览。")));
 
-    auto *form = new QFormLayout;
-    auto *dev = new QLineEdit(QStringLiteral("/dev/sdb2"));
+    auto *dev = new QLineEdit(QStringLiteral("/dev/sdb2")); dev->setObjectName(QStringLiteral("bdeDev"));
     dev->setPlaceholderText(QStringLiteral("加密卷设备，如 /dev/sdb3"));
-    auto *pass = new QLineEdit;
+    auto *pass = new QLineEdit; pass->setObjectName(QStringLiteral("bdePass"));
+    pass->setEchoMode(QLineEdit::Password);
     pass->setPlaceholderText(QStringLiteral("48 位数字恢复密码，可带连字符"));
-    auto *out = new QLineEdit(QStringLiteral("/tmp/bde.img"));
-    out->setPlaceholderText(QStringLiteral("解密输出原始镜像路径"));
-    auto *loop = new QLineEdit;
+    auto *show = new QCheckBox(QStringLiteral("显示密码"));
+    connect(show, &QCheckBox::toggled, page, [=](bool on) { pass->setEchoMode(on ? QLineEdit::Normal : QLineEdit::Password); });
+    auto *out = new QLineEdit(QStringLiteral("/tmp/bde.img")); out->setObjectName(QStringLiteral("bdeOut"));
+    out->setPlaceholderText(QStringLiteral("解密输出镜像路径"));
+    auto *loop = new QLineEdit; loop->setObjectName(QStringLiteral("bdeLoop"));
     loop->setPlaceholderText(QStringLiteral("挂载时自动填入 /dev/loopN"));
-    form->addRow(QStringLiteral("设备"), dev);
-    form->addRow(QStringLiteral("恢复密码"), pass);
-    form->addRow(QStringLiteral("输出镜像"), out);
-    form->addRow(QStringLiteral("loop 设备"), loop);
-    lay->addLayout(form);
+    auto *gForm = group(QStringLiteral("解锁参数"));
+    auto *ff = new QFormLayout;
+    ff->addRow(QStringLiteral("设备"), dev);
+    auto *prow = new QHBoxLayout; prow->addWidget(pass, 1); prow->addWidget(show);
+    ff->addRow(QStringLiteral("恢复密码"), prow);
+    ff->addRow(QStringLiteral("输出镜像"), out);
+    ff->addRow(QStringLiteral("loop 设备"), loop);
+    gForm->layout()->addLayout(ff);
+    lay->addWidget(gForm);
 
-    auto *row = new QHBoxLayout;
-    auto *infoBtn = new QPushButton(QStringLiteral("卷信息"));
-    auto *decBtn = new QPushButton(QStringLiteral("解密导出"));
-    auto *mountBtn = new QPushButton(QStringLiteral("挂载镜像"));
-    auto *umountBtn = new QPushButton(QStringLiteral("卸载并分离"));
-    row->addWidget(infoBtn); row->addWidget(decBtn); row->addWidget(mountBtn); row->addWidget(umountBtn);
-    lay->addLayout(row);
+    auto *infoBtn = actBtn(QStringLiteral("卷信息"), QStringLiteral("读卷头判断是否 BitLocker"));
+    infoBtn->setObjectName(QStringLiteral("bdeInfo"));
+    auto *decBtn = actBtn(QStringLiteral("解密导出"), QStringLiteral("用恢复密码导出明文镜像"));
+    decBtn->setObjectName(QStringLiteral("bdeDecrypt"));
+    auto *mountBtn = actBtn(QStringLiteral("挂载镜像"), QStringLiteral("loop 附着 + 挂载到 /mnt/bde"));
+    auto *umountBtn = actBtn(QStringLiteral("卸载并分离"), QStringLiteral("卸载 /mnt/bde 并分离 loop"));
+    auto *gAct = group(QStringLiteral("操作"));
+    auto *row = new QHBoxLayout; row->addWidget(infoBtn); row->addWidget(decBtn); row->addWidget(mountBtn); row->addWidget(umountBtn); row->addStretch();
+    gAct->layout()->addLayout(row);
+    lay->addWidget(gAct);
 
-    auto *log = makeLog();
-    lay->addWidget(log);
+    auto *bar = new QProgressBar; bar->hide(); bar->setTextVisible(false); bar->setMaximumHeight(6);
+    auto *log = makeLog(); log->setObjectName(QStringLiteral("bdeLog"));
+    lay->addWidget(bar); lay->addWidget(log, 1);
 
-    connect(infoBtn, &QPushButton::clicked, this, [=] {
-        log->appendPlainText(bk::bdeInfo(dev->text()));
-    });
+    connect(infoBtn, &QPushButton::clicked, this, [=] { log->appendPlainText(bk::bdeInfo(dev->text())); });
     connect(decBtn, &QPushButton::clicked, this, [=] {
         const QString d = dev->text(), p = pass->text(), o = out->text();
-        log->appendPlainText(QStringLiteral("开始解密 %1 ...").arg(d));
+        if (p.trimmed().isEmpty()) { log->appendPlainText("恢复密码不能为空"); return; }
+        bar->setRange(0, 0); bar->show(); decBtn->setEnabled(false);
         QtConcurrent::run([=] {
             auto emitLog = [log](const QString &m) {
                 QMetaObject::invokeMethod(log, [log, m] { log->appendPlainText(m); }, Qt::QueuedConnection);
             };
             QString r = bk::bdeExtract(d, p, o, emitLog);
-            emitLog(r);
+            QMetaObject::invokeMethod(log, [log, r, bar, decBtn]() {
+                log->appendPlainText(r);
+                bar->setRange(0, 1); bar->hide(); decBtn->setEnabled(true);
+            }, Qt::QueuedConnection);
         });
     });
     connect(mountBtn, &QPushButton::clicked, this, [=] {
-        QString img = out->text();
-        QString ldev = loop->text();
+        QString img = out->text(); QString ldev = loop->text();
         if (ldev.isEmpty()) {
             QString lr = bk::fsAttachLoop(img, &ldev);
             log->appendPlainText(lr);
@@ -532,45 +925,53 @@ QWidget *MainWindow::buildBitLockerPage()
         const QString ldev = loop->text();
         if (!ldev.isEmpty()) { log->appendPlainText(bk::fsDetachLoop(ldev)); loop->clear(); }
     });
-
     return page;
 }
 
 QWidget *MainWindow::buildPowerPage()
 {
     auto *page = new QWidget; auto *lay = new QVBoxLayout(page);
-    auto *h = new QLabel(QStringLiteral("电源操作 (reboot(2)/sysrq 原生)")); h->setFont(titleFont()); lay->addWidget(h);
-    auto *reboot = new QPushButton(QStringLiteral("重启 (warm reboot)"));
-    auto *cold = new QPushButton(QStringLiteral("冷重启 (cold reboot)"));
-    auto *off = new QPushButton(QStringLiteral("关机 (poweroff)"));
+    lay->addWidget(pageHeader(QStringLiteral("电源"),
+        QStringLiteral("reboot(2)/sysrq 原生。所有操作立即生效，未保存更改会丢失。")));
+    auto *g = group(QStringLiteral("操作"));
+    auto *gl = new QVBoxLayout;
+    auto *reboot = actBtn(QStringLiteral("重启 (warm reboot)"), QStringLiteral("正常重启"));
+    auto *cold = actBtn(QStringLiteral("冷重启 (cold reboot)"), QStringLiteral("跳过固件自检的重启"));
+    auto *off = dangerBtn(QStringLiteral("关机 (poweroff)"), QStringLiteral("立即关机"));
+    off->setObjectName(QStringLiteral("powerOff"));
+    for (auto *b : {reboot, cold, off}) { b->setMinimumHeight(44); gl->addWidget(b); }
+    g->layout()->addLayout(gl);
+    lay->addWidget(g);
+    lay->addStretch();
     connect(reboot, &QPushButton::clicked, page, [=]() {
-        if (QMessageBox::question(page, QStringLiteral("重启"), QStringLiteral("确认重启？未保存的更改会丢失。")) == QMessageBox::Yes) bk::powerReboot();
+        if (confirm(page, QStringLiteral("重启"), QStringLiteral("确认重启？未保存的更改会丢失。"))) bk::powerReboot();
     });
     connect(cold, &QPushButton::clicked, page, [=]() {
-        if (QMessageBox::question(page, QStringLiteral("冷重启"), QStringLiteral("确认冷重启？")) == QMessageBox::Yes) bk::powerCold();
+        if (confirm(page, QStringLiteral("冷重启"), QStringLiteral("确认冷重启？"))) bk::powerCold();
     });
     connect(off, &QPushButton::clicked, page, [=]() {
-        if (QMessageBox::question(page, QStringLiteral("关机"), QStringLiteral("确认关机？")) == QMessageBox::Yes) bk::powerOff();
+        if (confirm(page, QStringLiteral("关机"), QStringLiteral("确认关机？"))) bk::powerOff();
     });
-    lay->addWidget(reboot); lay->addWidget(cold); lay->addWidget(off); lay->addStretch();
     return page;
 }
 
 QWidget *MainWindow::buildAboutPage()
 {
     auto *page = new QWidget; auto *lay = new QVBoxLayout(page);
-    auto *info = new QPlainTextEdit; info->setReadOnly(true);
+    lay->addWidget(pageHeader(QStringLiteral("关于"), QStringLiteral("版本 / 实现方式 / 输入设备信息")));
+    auto *info = new QPlainTextEdit; info->setReadOnly(true); info->setFont(monoFont());
     info->setPlainText(QStringLiteral(
-        "linuxbasepeforwin\n"
+        "linuxbasepeforwin v1.1.0\n"
         "基于 Linux 内核的 USB 启动内存维护系统 (x86_64, BIOS+UEFI)\n"
-        "Buildroot + Qt6 Widgets/C++，全局 HighDPI 适配\n\n"
+        "Buildroot 2025.02 + Linux 6.12 + Qt6 Widgets/C++，全局 HighDPI 适配\n\n"
         "全部功能采用原生内核 syscall/ioctl 与底层库 API：\n"
-        "libwim / libhivex / BLKPG / BLKDISCARD / BLKZEROOUT /\n"
+        "libwim / libhivex / libbde / BLKPG / BLKDISCARD / BLKZEROOUT /\n"
         "NVMe passthrough / efivarfs / mount(2) / xattr / reboot(2)\n\n"
-        "NTFS 完整支持；ReFS 留空后续。构建/发布：GitHub Actions。"));
+        "NTFS 完整支持；ReFS 留空后续。构建/发布/真机自检：GitHub Actions。\n"
+        "测试覆盖见 docs/TESTING.md。"));
     const QVariant pi = qApp->property("pointerInfo");
     if (pi.isValid())
         info->appendPlainText(QStringLiteral("\n指针设备（原生 evdev）: ") + pi.toString());
-    lay->addWidget(info);
+    lay->addWidget(info, 1);
     return page;
 }

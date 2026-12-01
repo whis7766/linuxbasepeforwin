@@ -14,6 +14,7 @@
 | 功能 | 宿主 devtest | 真机 QEMU(bios) | 真机 QEMU(uefi/OVMF) | PVE 实机截图 |
 |---|---|---|---|---|
 | GUI 8 页签构建 + 离屏截图 | ✅ gui | —(串口不依赖 offscreen) | — | ✅ 8 页签 |
+| GUI 功能级操作（真实点击/填表/过确认框/捕获还原/新建/列对象/读元素/表格刷新） | ✅ guiops | — | — | ✅ 新界面截图 |
 | WIM 捕获/还原/内容一致 | ✅ wim | ✅ all | ✅ all | ✅ 页签 |
 | BCD 读/导出/元素读写 | ✅ bcd(真实 hive) | ✅ all(样本) | ✅ all | ✅ 页签 |
 | BCD 创建 + 写读回 | ✅ bcdcreate | ✅ all | ✅ all | — |
@@ -22,7 +23,9 @@
 | NTFS 挂载/写读/属性/ACL | ⚠️ runner 缺 ntfs3 时 SKIP | ✅ all(内核 ntfs3+样本) | ✅ all | ✅ 页签 |
 | 文件管理 增/删/改名/目录 | ✅ fsops | ✅ all | ✅ all | ✅ 页签 |
 | UEFI LOAD_OPTION 解析/截断守卫 | ✅ uefi | ✅ all | ✅ all | ✅ 页签 |
-| UEFI 真实 efivarfs 增/删启动项 | ⚠️ 无 efivarfs SKIP | ⚠️ SKIP | ✅ uefilive 真实写 | ✅ OVMF 读到 Boot0001 |
+| UEFI 真实 efivarfs 增/删启动项+驱动项、DriverOrder roundtrip | ⚠️ 无 efivarfs SKIP | ⚠️ SKIP | ✅ uefilive 真实写 | ✅ OVMF 读到 Boot0001 |
+| BCD 删除元素 / 块设备枚举 / 非 NVMe sanitize log 干净返回 | ✅ all | ✅ all | ✅ all | — |
+| NTFS ACL 写回+读回一致 | ⚠️ runner 缺 ntfs3 时 SKIP | ✅ all | ✅ all | ✅ 页签 |
 | BitLocker 非加密卷干净失败 | ✅ bde | ✅ all | ✅ all | ✅ 页签 |
 | BitLocker 真实加密卷解密 | ⬜ 无公开样本 | ⬜ | ⬜ | ⬜ |
 | 电源 reboot(2)/sysrq | 代码审查 | 自检末尾 poweroff 实证 | 同左 | ✅ 页签 |

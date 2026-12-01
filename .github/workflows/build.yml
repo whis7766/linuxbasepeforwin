@@ -76,6 +76,15 @@ jobs:
           name: gui-screenshots
           path: ${{ runner.temp }}/shots
           if-no-files-found: warn
+      - name: GUI functional ops (real clicks / forms / confirm dialogs)
+        run: ./dev-build/lbpe-selftest guiops "$RUNNER_TEMP/guiops-shots"
+      - name: Upload guiops screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: guiops-screenshots
+          path: ${{ runner.temp }}/guiops-shots
+          if-no-files-found: warn
       - name: WIM capture/apply
         run: ./dev-build/lbpe-selftest wim "$RUNNER_TEMP/wim"
       - name: BCD read/write

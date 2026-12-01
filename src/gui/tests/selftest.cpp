@@ -21,6 +21,15 @@
 #include <QFileInfo>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QTableWidget>
+#include <QComboBox>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QPlainTextEdit>
+#include <QMessageBox>
+#include <QInputDialog>
+#include <QTimer>
+#include <QEventLoop>
 #include <cstdio>
 
 static int fails = 0;
@@ -234,6 +243,12 @@ static int runNtfs(const QString &dev, const QString &mnt)
 
     QString acl = bk::fsAclGet(file);
     fprintf(stdout, "  ACL: %s\n", acl.left(200).toUtf8().constData());
+    if (!acl.isEmpty() && !acl.startsWith("error")) {
+        QString as = bk::fsAclSet(file, acl);
+        check(!as.startsWith("error"), "ACL 写回: " + as);
+        QString acl2 = bk::fsAclGet(file);
+        check(acl2 == acl, "ACL 写后读回一致");
+    }
 
     QString u = bk::fsUnmount(mnt);
     check(u.contains("unmounted") || u.isEmpty(), "卸载: " + u);
@@ -280,6 +295,26 @@ static int runUefiLive()
     QString list2 = bk::uefiList();
     check(!QFile::exists(vpath), "删除后 efivarfs 变量文件消失");
     Q_UNUSED(list2);
+
+    // 驱动项增删 + DriverOrder  roundtrip（真实 efivarfs）
+    QString da = bk::uefiAddDriver(QStringLiteral("lbpe-selftest-drv"), QStringLiteral("01041400"));
+    check(da.startsWith("added"), "UEFI 真实添加驱动项: " + da);
+    if (da.startsWith("added")) {
+        QString dtoken = da.section(' ', 1, 1);
+        QString dnum = dtoken.left(10).mid(6);   // Driver000X -> 000X
+        QString dd = bk::uefiDelDriver(dnum);
+        check(dd.startsWith("deleted"), "UEFI 真实删除驱动项: " + dd);
+    }
+    QString ord0 = bk::uefiDrvOrder();
+    if (!ord0.isEmpty() && ord0 != "(none)") {
+        QString csv;
+        const QStringList parts = ord0.split(' ', Qt::SkipEmptyParts);
+        for (const QString &p : parts) { if (!csv.isEmpty()) csv += ','; csv += p; }
+        QString sr = bk::uefiSetDriverOrder(csv);
+        check(!sr.startsWith("error"), "DriverOrder roundtrip 写: " + sr);
+        QString ord1 = bk::uefiDrvOrder();
+        check(ord1 == ord0, "DriverOrder roundtrip 读回一致");
+    }
     return 0;
 }
 
@@ -370,6 +405,29 @@ static int runAll()
     fprintf(stdout, "-- fsops --\n"); runFsOps(work + "/fs");
     fprintf(stdout, "-- bcdcreate --\n"); runBcdCreate(work + "/created.hive");
 
+    fprintf(stdout, "-- disklist/nvmelog --\n");
+    check(!bk::blockDevices().isEmpty(), "块设备枚举非空");
+    check(!bk::diskList().isEmpty(), "diskList 非空");
+    {
+        QString nd = bk::blockDevices().isEmpty() ? QStringLiteral("/dev/null") : bk::blockDevices().first();
+        QString nl = bk::nvmeSanitizeLog(nd);
+        check(!nl.isEmpty(), "非 NVMe 设备 sanitize log 干净返回: " + nl.left(80));
+    }
+
+    fprintf(stdout, "-- bcddelete --\n");
+    {
+        QString hp = work + "/created.hive";
+        QStringList gs = bk::bcdObjectGuids(hp);
+        if (!gs.isEmpty()) {
+            QStringList ids = bk::bcdElementIds(hp, gs.first());
+            if (!ids.isEmpty()) {
+                QString dr = bk::bcdDeleteElement(hp, gs.first(), ids.first());
+                check(!dr.startsWith("error"), "BCD 删除元素: " + dr);
+                check(!bk::bcdElementIds(hp, gs.first()).contains(ids.first()), "删除后元素消失");
+            }
+        }
+    }
+
     const QString bcdSample = QStringLiteral("/usr/share/lbpe/bcd-sample.hive");
     if (QFileInfo(bcdSample).exists()) {
         QString copy = work + "/bcd-work.hive";
@@ -406,6 +464,134 @@ static int runAll()
     return fails == 0 ? 0 : 1;
 }
 
+// ---- GUI 功能级自检：offscreen 真实点击按钮/填表/过确认框，断言状态变化 ----
+static void autoDialogs()
+{
+    // 周期性地替模态框作答：确认框点 Yes；输入框按标题填名并 accept。
+    auto *t = new QTimer(qApp);
+    QObject::connect(t, &QTimer::timeout, qApp, []() {
+        QWidget *m = QApplication::activeModalWidget();
+        if (!m) return;
+        if (auto *mb = qobject_cast<QMessageBox *>(m)) {
+            if (auto *b = mb->button(QMessageBox::Yes)) b->click();
+            else mb->accept();
+        } else if (auto *id = qobject_cast<QInputDialog *>(m)) {
+            QString title = id->windowTitle();
+            id->setTextValue(title.contains("文件夹") ? "guiops-dir" : "guiops.txt");
+            id->accept();
+        }
+    });
+    t->start(30);
+}
+
+static bool waitLog(QPlainTextEdit *log, const QString &needle, int ms = 20000)
+{
+    QEventLoop loop;
+    QTimer poll;
+    QObject::connect(&poll, &QTimer::timeout, &loop, [&]() {
+        if (log->toPlainText().contains(needle)) loop.quit();
+    });
+    QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+    poll.start(50);
+    loop.exec();
+    return log->toPlainText().contains(needle);
+}
+
+static int runGuiOps(const QString &shotDir)
+{
+    static char a0[] = "lbpe-selftest", a1[] = "-platform", a2[] = "offscreen";
+    char *args[] = {a0, a1, a2, nullptr};
+    int argc = 3;
+    QApplication app(argc, args);
+    QFont base = app.font();
+    base.setFamilies({QStringLiteral("WenQuanYi Zen Hei"), QStringLiteral("Noto Sans CJK SC"), QStringLiteral("DejaVu Sans")});
+    base.setPointSize(14);
+    app.setFont(base);
+    MainWindow w;
+    w.resize(1280, 800);
+    w.show();
+    QApplication::processEvents();
+    autoDialogs();
+
+    auto *tabs = w.findChild<QTabWidget *>();
+    check(tabs && tabs->count() >= 8, "GUI 页签数量");
+
+    auto btn = [&](const char *name) { return w.findChild<QPushButton *>(QLatin1String(name)); };
+    auto line = [&](const char *name) { return w.findChild<QLineEdit *>(QLatin1String(name)); };
+    auto combo = [&](const char *name) { return w.findChild<QComboBox *>(QLatin1String(name)); };
+    auto logOf = [&](const char *name) { return w.findChild<QPlainTextEdit *>(QLatin1String(name)); };
+
+    // 磁盘页：刷新 → 表格有行
+    tabs->setCurrentIndex(2); QApplication::processEvents();
+    if (auto *b = btn("diskRefresh")) b->click();
+    QApplication::processEvents();
+    auto *dt = w.findChild<QTableWidget *>(QLatin1String("diskTable"));
+    check(dt && dt->rowCount() > 0, QString("磁盘表格行数 %1").arg(dt ? dt->rowCount() : -1));
+
+    // UEFI 页：刷新 → 表格（UEFI 有行；BIOS 无 efivarfs 允许 0 行但不崩溃）
+    tabs->setCurrentIndex(4); QApplication::processEvents();
+    if (auto *b = btn("uefiRefresh")) b->click();
+    QApplication::processEvents();
+    auto *ut = w.findChild<QTableWidget *>(QLatin1String("uefiTable"));
+    check(ut != nullptr, "UEFI 表格存在");
+    if (efivarfsPresent()) check(ut->rowCount() > 0, QString("UEFI 表格行数 %1").arg(ut->rowCount()));
+
+    // BCD 页：样本 → 列对象 → 读元素
+    const QString sample = QStringLiteral("/usr/share/lbpe/bcd-sample.hive");
+    if (QFileInfo(sample).exists()) {
+        tabs->setCurrentIndex(3); QApplication::processEvents();
+        QString work = QStringLiteral("/tmp/lbpe-guiops-bcd.hive");
+        QFile::remove(work); QFile::copy(sample, work);
+        if (auto *l = line("bcdFile")) l->setText(work);
+        if (auto *b = btn("bcdList")) b->click();
+        QApplication::processEvents();
+        auto *obj = combo("bcdObj");
+        check(obj && obj->count() > 0, QString("BCD 对象下拉 %1").arg(obj ? obj->count() : -1));
+        if (auto *b = btn("bcdGet")) b->click();
+        QApplication::processEvents();
+        auto *val = w.findChild<QPlainTextEdit *>(QLatin1String("bcdVal"));
+        check(val && !val->toPlainText().isEmpty(), "BCD 读元素填值框");
+    }
+
+    // 文件管理页：新建文件夹/文件（过输入框）
+    tabs->setCurrentIndex(1); QApplication::processEvents();
+    QDir().mkpath(QStringLiteral("/mnt"));
+    if (auto *b = btn("fmNewDir")) b->click();
+    QApplication::processEvents();
+    check(QDir(QStringLiteral("/mnt/guiops-dir")).exists(), "GUI 新建文件夹");
+    if (auto *b = btn("fmNewFile")) b->click();
+    QApplication::processEvents();
+    check(QFile::exists(QStringLiteral("/mnt/guiops.txt")) || QFile::exists(QStringLiteral("/mnt/guiops-dir/guiops.txt")), "GUI 新建文件");
+
+    // WIM 页：真实捕获 + 还原（过确认框），断言日志 OK 与产物
+    tabs->setCurrentIndex(0); QApplication::processEvents();
+    QString work = QStringLiteral("/tmp/lbpe-guiops-wim");
+    QDir().mkpath(work + "/src");
+    QFile f(work + "/src/a.txt"); f.open(QIODevice::WriteOnly); f.write("guiops"); f.close();
+    if (auto *l = line("wimSrc")) l->setText(work + "/src");
+    if (auto *l = line("wimPath")) l->setText(work + "/g.wim");
+    if (auto *b = btn("wimCapture")) b->click();
+    check(waitLog(logOf("wimLog"), "OK"), "GUI 捕获日志 OK");
+    check(QFileInfo(work + "/g.wim").size() > 0, "GUI 捕获产物");
+    if (auto *l = line("wimDest")) l->setText(work + "/dst");
+    if (auto *b = btn("wimApply")) b->click();
+    check(waitLog(logOf("wimLog"), "OK"), "GUI 还原日志 OK");
+    check(QFile::exists(work + "/dst/a.txt"), "GUI 还原产物");
+
+    // 逐页截图
+    QDir().mkpath(shotDir);
+    for (int i = 0; i < tabs->count(); ++i) {
+        tabs->setCurrentIndex(i);
+        QApplication::processEvents();
+        QPixmap pm = w.grab();
+        QString safe = tabs->tabText(i);
+        safe.replace(QRegularExpression("[^\\p{L}\\p{N}]+"), "_");
+        QString path = QString("%1/%2_%3.png").arg(shotDir).arg(i, 2, 10, QChar('0')).arg(safe);
+        check(pm.save(path), "截图: " + path);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const QString mode = argc > 1 ? argv[1] : QString();
@@ -418,6 +604,11 @@ int main(int argc, char **argv)
         runUefiLive();
         fprintf(stdout, "== %s: %d failure(s) ==\n", mode.toUtf8().constData(), fails);
         return fails == 0 ? 0 : 1;
+    }
+    if (mode == "guiops") {
+        int r = runGuiOps(argcAll > 2 ? QString::fromLocal8Bit(argv[2]) : QStringLiteral("/tmp/lbpe-guiops-shots"));
+        fprintf(stdout, "== %s: %d failure(s) ==\n", mode.toUtf8().constData(), fails);
+        return fails == 0 ? r : 1;
     }
     if (mode == "gui" || mode == "uefi") {
         int r = mode == "gui" ? runGui(argcAll > 2 ? QString::fromLocal8Bit(argv[2]) : QStringLiteral("/tmp/lbpe-shots")) : runUefi();
