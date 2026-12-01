@@ -38,6 +38,25 @@
 - **NTFS ACL**：无独立 SECURITY_DESCRIPTOR 的文件返回默认 SD 语义（ntfs3 行为），已在 README 标注。
 - **BCD 创建**：best-effort 骨架，非完整 bcdboot 等价物。
 - **宿主 devtest 的 NTFS**：GitHub runner 内核可能无 ntfs3 → SKIP；真机 QEMU 腿用 ISO 内核 6.12 必测。
+- **纯 Live-CD 无目标盘**：`blockDevices()` 正则只收 sd/nvme/vd/xvd，只有 sr0/loop 时枚举为空属正常，
+  selftest 记为 SKIP（`diskList` 仍断言非空）。
+- **PVE 帧缓冲中文**：linuxfb 控制台没有 CJK 点阵字体，自检文本里的中文显示为方块；
+  PASS/FAIL 与英文用例名可读，GUI 内中文正常（Qt 字体随镜像打包）。
+
+## 自检输出约定
+
+- 所有 `[PASS]/[FAIL]` 统一写 stdout 并 `fflush`，避免 stderr 无缓冲与 stdout 缓冲造成控制台乱序。
+- 失败用例在 `== ALL: N failure(s) ==` 之前逐行以 `FAILED: <用例名>` 汇总，方便实机截图直接读出。
+
+## v1.1.0 实测记录（run 46562865241 / 46553309585 系列）
+
+| 层 | 结果 |
+|---|---|
+| 宿主 gui-check + devtest（含 guiops） | success |
+| QEMU 真机自检 BIOS | success，`== ALL: 0 failure(s) ==` |
+| QEMU 真机自检 UEFI/OVMF（真实 efivarfs 写入） | success，`== ALL: 0 failure(s) ==` |
+| PVE 实机（OVMF，真机自检 ISO） | `== ALL: 0 failure(s) ==` rc=0 |
+| PVE 实机（OVMF，主 ISO GUI 8 页签） | 中文/HighDPI 正常，截图 `pve-shots-new/16..23` |
 
 ## 复现
 
