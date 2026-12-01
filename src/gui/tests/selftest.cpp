@@ -305,16 +305,13 @@ static int runUefiLive()
         QString dd = bk::uefiDelDriver(dnum);
         check(dd.startsWith("deleted"), "UEFI 真实删除驱动项: " + dd);
     }
+    // DriverOrder roundtrip：写已知值再读回（读回为空格分隔 hex），随后恢复原值
     QString ord0 = bk::uefiDrvOrder();
-    if (!ord0.isEmpty() && ord0 != "(none)") {
-        QString csv;
-        const QStringList parts = ord0.split(' ', Qt::SkipEmptyParts);
-        for (const QString &p : parts) { if (!csv.isEmpty()) csv += ','; csv += p; }
-        QString sr = bk::uefiSetDriverOrder(csv);
-        check(!sr.startsWith("error"), "DriverOrder roundtrip 写: " + sr);
-        QString ord1 = bk::uefiDrvOrder();
-        check(ord1 == ord0, "DriverOrder roundtrip 读回一致");
-    }
+    QString sr = bk::uefiSetDriverOrder(QStringLiteral("0001,0000"));
+    check(!sr.startsWith("error"), "DriverOrder roundtrip 写: " + sr);
+    check(bk::uefiDrvOrder().trimmed() == QStringLiteral("0001 0000"), "DriverOrder roundtrip 读回一致");
+    QString restore = (ord0 == "(empty)" || ord0 == "(none)") ? QString() : ord0.trimmed().replace(' ', ',');
+    bk::uefiSetDriverOrder(restore);
     return 0;
 }
 
