@@ -31,6 +31,9 @@
 #include <QTimer>
 #include <QEventLoop>
 #include <QStringList>
+#include <QDirIterator>
+#include <QElapsedTimer>
+#include <sys/statvfs.h>
 #include <cstdio>
 
 static int fails = 0;
@@ -362,6 +365,85 @@ static int runBcdCreate(const QString &path)
     return 0;
 }
 
+// ---- 真实 Windows 镜像部署：挂载目标分区 → libwim 应用 → 写 ESP 引导 ----
+// 用法：lbpe-selftest deploy <install.wim> <index> <win 分区> <ESP 分区>
+static int runDeploy(const QString &wimPath, int index, const QString &winPart, const QString &espPart)
+{
+    fprintf(stdout, "-- deploy --\n");
+    fprintf(stdout, "  wim=%s index=%d win=%s esp=%s\n",
+            wimPath.toUtf8().constData(), index,
+            winPart.toUtf8().constData(), espPart.toUtf8().constData());
+
+    check(QFile::exists(wimPath), "WIM 源文件可读");
+    if (!QFile::exists(wimPath)) return 1;
+
+    const QString winMount = QStringLiteral("/mnt/win");
+    const QString espMount = QStringLiteral("/mnt/esp");
+    QDir().mkpath(winMount);
+    QDir().mkpath(espMount);
+
+    QString m1 = bk::fsMount(winPart, winMount);
+    check(m1.startsWith(QStringLiteral("mounted")), "挂载 Windows 目标分区: " + m1);
+    if (!m1.startsWith(QStringLiteral("mounted"))) return 1;
+    QString m2 = bk::fsMount(espPart, espMount);
+    check(m2.startsWith(QStringLiteral("mounted")), "挂载 ESP: " + m2);
+
+    // 目标容量要装得下解压后的镜像（防止小分区半途失败）
+    {
+        struct statvfs sv{};
+        if (statvfs(winMount.toUtf8().constData(), &sv) == 0) {
+            const quint64 freeBytes = quint64(sv.f_bavail) * sv.f_frsize;
+            fprintf(stdout, "  目标分区可用 %.1f GiB\n", double(freeBytes) / (1024.0 * 1024 * 1024));
+            check(freeBytes > 6ull * 1024 * 1024 * 1024, "目标分区可用空间 > 6GiB");
+        }
+    }
+
+    QElapsedTimer timer; timer.start();
+    QString r = bk::wimApply(wimPath, index, winMount,
+                             [](const QString &m) { fprintf(stdout, "  [wim] %s\n", m.toUtf8().constData()); fflush(stdout); });
+    fprintf(stdout, "  apply: %s (%.1fs)\n", r.toUtf8().constData(), timer.elapsed() / 1000.0);
+    check(!r.startsWith(QStringLiteral("error")), "WIM 应用成功");
+    if (r.startsWith(QStringLiteral("error"))) return 1;
+
+    // 关键文件与规模断言：不是只看返回值，确认真的落盘了
+    const QStringList must = {
+        QStringLiteral("/Windows/System32/ntoskrnl.exe"),
+        QStringLiteral("/Windows/System32/config/SYSTEM"),
+        QStringLiteral("/Windows/explorer.exe"),
+        QStringLiteral("/Windows/Boot/EFI/bootmgfw.efi"),
+        QStringLiteral("/Boot/BCD"),
+    };
+    for (const QString &p : must) {
+        const QString full = winMount + p;
+        check(QFile::exists(full), "部署产物存在: " + p);
+    }
+    int n = 0;
+    QDirIterator it(winMount + "/Windows/System32", QDir::Files, QDirIterator::NoIteratorFlags);
+    while (it.hasNext()) { it.next(); ++n; }
+    check(n > 5000, QStringLiteral("System32 文件数 %1 (>5000)").arg(n));
+    {
+        struct statvfs sv{};
+        if (statvfs(winMount.toUtf8().constData(), &sv) == 0) {
+            const quint64 total = quint64(sv.f_blocks) * sv.f_frsize;
+            const quint64 freeBytes = quint64(sv.f_bavail) * sv.f_frsize;
+            fprintf(stdout, "  部署后已用 %.1f GiB / %.1f GiB\n",
+                    double(total - freeBytes) / (1024.0 * 1024 * 1024),
+                    double(total) / (1024.0 * 1024 * 1024));
+        }
+    }
+
+    QString rep = bk::windowsBootRepair(espMount, winMount);
+    fprintf(stdout, "%s\n", rep.toUtf8().constData());
+    check(rep.contains(QStringLiteral("bootmgfw")), "引导修复写入 bootmgfw.efi");
+    check(QFile::exists(espMount + "/EFI/Microsoft/Boot/BCD"), "ESP 存在 BCD 存储");
+    check(QFile::exists(espMount + "/EFI/Boot/BOOTX64.EFI"), "ESP 存在兜底 BOOTX64.EFI");
+
+    bk::fsUnmount(espMount);
+    bk::fsUnmount(winMount);
+    fflush(stdout);
+    return 0;
+}
+
 static int runFsOps(const QString &dir)
 {
     QDir().mkpath(dir);
@@ -613,6 +695,14 @@ int main(int argc, char **argv)
         runUefiLive();
         fprintf(stdout, "== %s: %d failure(s) ==\n", mode.toUtf8().constData(), fails);
         return fails == 0 ? 0 : 1;
+    }
+    if (mode == "deploy") {
+        if (argcAll < 6) { fprintf(stderr, "usage: %s deploy <wim> <index> <winpart> <esppart>\n", argv[0]); return 2; }
+        int r = runDeploy(QString::fromLocal8Bit(argv[2]), QString(argv[3]).toInt(),
+                          QString::fromLocal8Bit(argv[4]), QString::fromLocal8Bit(argv[5]));
+        fprintf(stdout, "== deploy: %d failure(s) ==\n", fails);
+        fflush(stdout);
+        return fails == 0 ? r : 1;
     }
     if (mode == "guiops") {
         int r = runGuiOps(argcAll > 2 ? QString::fromLocal8Bit(argv[2]) : QStringLiteral("/tmp/lbpe-guiops-shots"));

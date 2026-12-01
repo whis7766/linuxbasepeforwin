@@ -15,7 +15,26 @@ case "$1" in
       export QT_QPA_FONTDIR=/usr/share/fonts XDG_RUNTIME_DIR=/tmp
       echo "=== LBPE SELFTEST mode=$ST ===" > /dev/console
       echo "=== LBPE SELFTEST mode=$ST ===" > /dev/ttyS0
-      /usr/bin/lbpe-selftest "$ST" > /tmp/lbpe-st.log 2>&1
+      if [ "$ST" = "deploy" ]; then
+        # 真实镜像部署：cmdline 里给路径与索引
+        #   lbpe.selftest=deploy lbpe.wim=/mnt/src/install.wim lbpe.idx=1 lbpe.win=/dev/vda3 lbpe.esp=/dev/vda1
+        WIM=$(sed -n 's/.*lbpe\.wim=\([^ ]*\).*/\1/p' /proc/cmdline)
+        IDX=$(sed -n 's/.*lbpe\.idx=\([0-9]*\).*/\1/p' /proc/cmdline)
+        WP=$(sed -n 's/.*lbpe\.win=\([^ ]*\).*/\1/p' /proc/cmdline)
+        EP=$(sed -n 's/.*lbpe\.esp=\([^ ]*\).*/\1/p' /proc/cmdline)
+        [ -z "$IDX" ] && IDX=1
+        [ -z "$WP" ] && WP=/dev/vda3
+        [ -z "$EP" ] && EP=/dev/vda1
+        # 源介质盘（内含 install.wim 的 NTFS 卷）默认挂到 /mnt/src 再跑
+        SRC=$(sed -n 's/.*lbpe\.src=\([^ ]*\).*/\1/p' /proc/cmdline)
+        if [ -n "$SRC" ]; then
+          mkdir -p /mnt/src
+          mount -t ntfs3 -o ro "$SRC" /mnt/src 2>/dev/null || mount -t ntfs3 "$SRC" /mnt/src 2>/dev/null || true
+        fi
+        /usr/bin/lbpe-selftest deploy "$WIM" "$IDX" "$WP" "$EP" > /tmp/lbpe-st.log 2>&1
+      else
+        /usr/bin/lbpe-selftest "$ST" > /tmp/lbpe-st.log 2>&1
+      fi
       RC=$?
       cat /tmp/lbpe-st.log > /dev/console
       cat /tmp/lbpe-st.log > /dev/ttyS0
