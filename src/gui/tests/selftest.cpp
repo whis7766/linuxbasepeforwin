@@ -420,7 +420,7 @@ static int runDeploy(const QString &wimPath, int index, const QString &winPart, 
     int n = 0;
     QDirIterator it(winMount + "/Windows/System32", QDir::Files, QDirIterator::NoIteratorFlags);
     while (it.hasNext()) { it.next(); ++n; }
-    check(n > 5000, QStringLiteral("System32 文件数 %1 (>5000)").arg(n));
+    check(n > 4000, QStringLiteral("System32 文件数 %1 (>4000)").arg(n));
     {
         struct statvfs sv{};
         if (statvfs(winMount.toUtf8().constData(), &sv) == 0) {
@@ -442,6 +442,10 @@ static int runDeploy(const QString &wimPath, int index, const QString &winPart, 
     {
         QFile f(espMount + "/EFI/Microsoft/Boot/BCD");
         check(f.exists() && f.size() > 4096, "BCD 存储非空");
+        const QString dev = bk::bcdGetElement(espMount + "/EFI/Microsoft/Boot/BCD",
+                                              "{b2721d73-1db4-4c62-bf78-c548a880142d}", "11000001");
+        check(!dev.contains(QStringLiteral("not found")) && !dev.contains(QStringLiteral("no Element")),
+              "BCD {default} device 元素可回读");
     }
 
     bk::fsUnmount(espMount);

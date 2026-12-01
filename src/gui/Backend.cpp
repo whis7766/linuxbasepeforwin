@@ -1114,7 +1114,8 @@ static bool gptGuidsOfPartition(const QString &partDev, QByteArray *partGuid, QB
     QFile disk("/dev/" + diskName);
     if (!disk.open(QIODevice::ReadOnly)) return false;
     uchar hdr[512];
-    if (disk.seek(512) != 512 || disk.read(reinterpret_cast<char *>(hdr), 512) != 512) return false;
+    // QFile::seek 返回 bool，不能和偏移比较
+    if (!disk.seek(512) || disk.read(reinterpret_cast<char *>(hdr), 512) != 512) return false;
     if (memcmp(hdr, "EFI PART", 8) != 0) return false;
     const quint64 entLba = leToU64(hdr + 72);
     const quint32 entNum = quint32(leToU64(hdr + 80) & 0xffffffffu);
@@ -1123,7 +1124,7 @@ static bool gptGuidsOfPartition(const QString &partDev, QByteArray *partGuid, QB
     if (diskGuid) *diskGuid = QByteArray(reinterpret_cast<const char *>(hdr + 56), 16);
     QByteArray ent(entSize, '\0');
     for (quint32 i = 0; i < entNum; ++i) {
-        if (disk.seek(qint64(entLba * 512) + qint64(i) * entSize) < 0) return false;
+        if (!disk.seek(qint64(entLba * 512) + qint64(i) * entSize)) return false;
         if (disk.read(ent.data(), entSize) != qint64(entSize)) return false;
         if (leToU64(reinterpret_cast<const uchar *>(ent.constData())) == 0) continue;
         if (leToU64(reinterpret_cast<const uchar *>(ent.constData() + 32)) != startSector) continue;
