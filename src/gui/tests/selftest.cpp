@@ -553,15 +553,17 @@ static int runGuiOps(const QString &shotDir)
         check(val && !val->toPlainText().isEmpty(), "BCD 读元素填值框");
     }
 
-    // 文件管理页：新建文件夹/文件（过输入框）
+    // 文件管理页：新建文件夹/文件（过输入框）。宿主非 root，/mnt 不可写 → 用可写临时目录作当前目录。
     tabs->setCurrentIndex(1); QApplication::processEvents();
-    QDir().mkpath(QStringLiteral("/mnt"));
+    QString fmwork = QStringLiteral("/tmp/lbpe-guiops-fm");
+    QDir().mkpath(fmwork);
+    if (auto *l = line("fmPathBar")) l->setText(fmwork);
     if (auto *b = btn("fmNewDir")) b->click();
     QApplication::processEvents();
-    check(QDir(QStringLiteral("/mnt/guiops-dir")).exists(), "GUI 新建文件夹");
+    check(QDir(fmwork + "/guiops-dir").exists(), "GUI 新建文件夹");
     if (auto *b = btn("fmNewFile")) b->click();
     QApplication::processEvents();
-    check(QFile::exists(QStringLiteral("/mnt/guiops.txt")) || QFile::exists(QStringLiteral("/mnt/guiops-dir/guiops.txt")), "GUI 新建文件");
+    check(QFile::exists(fmwork + "/guiops.txt") || QFile::exists(fmwork + "/guiops-dir/guiops.txt"), "GUI 新建文件");
 
     // WIM 页：真实捕获 + 还原（过确认框），断言日志 OK 与产物
     tabs->setCurrentIndex(0); QApplication::processEvents();

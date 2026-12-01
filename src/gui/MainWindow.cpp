@@ -330,7 +330,8 @@ QWidget *MainWindow::buildFileManagerPage()
     tree->setAlternatingRowColors(true);
     tree->setSelectionMode(QAbstractItemView::SingleSelection);
     tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    auto *pathBar = new QLineEdit; pathBar->setReadOnly(true); pathBar->setText(QStringLiteral("/mnt"));
+    auto *pathBar = new QLineEdit; pathBar->setObjectName(QStringLiteral("fmPathBar"));
+    pathBar->setReadOnly(true); pathBar->setText(QStringLiteral("/mnt"));
     auto *up = actBtn(QStringLiteral("上级"), QStringLiteral("回到上一级目录"));
     auto *refresh = actBtn(QStringLiteral("刷新"), QStringLiteral("重新读取目录"));
     auto *prow = new QHBoxLayout; prow->addWidget(new QLabel(QStringLiteral("当前"))); prow->addWidget(pathBar, 1); prow->addWidget(up); prow->addWidget(refresh);
