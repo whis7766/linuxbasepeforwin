@@ -53,9 +53,13 @@ static enum wimlib_progress_status prog(enum wimlib_progress_msg msg,
             int pct = int(done * 100 / total);
             if (pct / 10 != lastPct / 10) {
                 lastPct = pct;
-                (*log)(QString("解包 %1%（%2 / %3 MiB，已处理 %4/%5 个文件）")
+                QString cur = info->extract.cur_path
+                                  ? QString::fromWCharArray(info->extract.cur_path)
+                                  : QStringLiteral("(unknown)");
+                (*log)(QString("解包 %1%（%2 / %3 MiB，文件 %4/%5：%6）")
                        .arg(pct).arg(done >> 20).arg(total >> 20)
-                       .arg(info->extract.current_file_count).arg(info->extract.total_file_count));
+                       .arg(info->extract.current_file_count).arg(info->extract.end_file_count)
+                       .arg(cur));
             }
         }
     }
