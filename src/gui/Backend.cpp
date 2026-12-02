@@ -25,6 +25,7 @@
 #include <QRegularExpression>
 #include <QRandomGenerator>
 #include <QProcess>
+#include <QElapsedTimer>
 #include <cstring>
 #include <cstdio>
 
@@ -500,8 +501,22 @@ QString fsFormat(const QString &partDev, const QString &kind, const QString &lab
     p.setProcessChannelMode(QProcess::MergedChannels);
     p.start(exe, args);
     if (!p.waitForStarted(5000)) return QStringLiteral("无法启动 ") + exe;
-    if (!p.waitForFinished(1800000)) { p.kill(); p.waitForFinished(3000); return prog + QStringLiteral(" 超时"); }
-    const QString out = QString::fromLocal8Bit(p.readAll()).trimmed();
+    // 不能直接 waitForFinished：子进程输出（mkntfs 的进度行）超过管道缓冲就会把它自己阻塞死，
+    // 表现是格式化永远"执行中"。这里边等边把输出抽走。
+    QString out;
+    QElapsedTimer et; et.start();
+    while (p.state() != QProcess::NotRunning) {
+        p.waitForFinished(200);
+        out += QString::fromLocal8Bit(p.readAll());
+        if (et.elapsed() > 1800000) {
+            p.kill();
+            p.waitForFinished(3000);
+            return prog + QStringLiteral(" 超时（已跑 %1s，尾部输出: %2）")
+                       .arg(et.elapsed() / 1000).arg(out.right(300));
+        }
+    }
+    out += QString::fromLocal8Bit(p.readAll());
+    out = out.trimmed();
     if (p.exitCode() != 0) return QString("%1 失败(rc=%2): %3").arg(prog).arg(p.exitCode()).arg(out.right(400));
     // 回读格式化后的文件系统自报的大小：卷被写成多大于/小于分区，一眼就能看出来
     quint64 fsSectors = 0;
