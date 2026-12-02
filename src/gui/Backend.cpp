@@ -451,10 +451,15 @@ QString fsFormat(const QString &partDev, const QString &kind, const QString &lab
     } else {
         return QStringLiteral("不支持的格式类型: ") + kind;
     }
+    // PE 里这些工具装在 /sbin 或 /usr/sbin，GUI 进程的 PATH 不一定包含它们
+    QString exe;
+    const QStringList cands = {"/sbin/" + prog, "/usr/sbin/" + prog, "/bin/" + prog, "/usr/bin/" + prog};
+    for (const QString &c : cands) if (QFile::exists(c)) { exe = c; break; }
+    if (exe.isEmpty()) exe = prog;
     QProcess p;
     p.setProcessChannelMode(QProcess::MergedChannels);
-    p.start(prog, args);
-    if (!p.waitForStarted(5000)) return QStringLiteral("无法启动 ") + prog;
+    p.start(exe, args);
+    if (!p.waitForStarted(5000)) return QStringLiteral("无法启动 ") + exe;
     if (!p.waitForFinished(600000)) { p.kill(); p.waitForFinished(3000); return prog + QStringLiteral(" 超时"); }
     const QString out = QString::fromLocal8Bit(p.readAll()).trimmed();
     if (p.exitCode() != 0) return QString("%1 失败(rc=%2): %3").arg(prog).arg(p.exitCode()).arg(out.right(400));

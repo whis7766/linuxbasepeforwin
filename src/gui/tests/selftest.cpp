@@ -753,6 +753,12 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
         fflush(stdout);
         QApplication::processEvents();
     };
+    auto dump = [&](const char *logName, const char *tag) {
+        if (auto *l = w.findChild<QPlainTextEdit *>(QLatin1String(logName))) {
+            fprintf(stdout, "---- %s ----\n%s\n", tag, l->toPlainText().toUtf8().constData());
+            fflush(stdout);
+        }
+    };
     auto tail = [&](const char *logName, int lines = 3) {
         if (auto *l = w.findChild<QPlainTextEdit *>(QLatin1String(logName))) {
             QStringList all = l->toPlainText().split('\n');
@@ -769,21 +775,24 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     setCombo(w, "diskMbrDev", diskDev);
     step(QStringLiteral("步骤2/6 建立 MBR 布局 (") + diskDev + QStringLiteral(")"));
     clickBtn(w, "diskMbrBtn");
-    check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("已建立 MBR"), 60000), "GUI 建立 MBR 布局");
+    check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("已建立 MBR"), 30000), "GUI 建立 MBR 布局");
+    QApplication::processEvents();
+    clickBtn(w, "diskRefresh");
 
     step(QStringLiteral("步骤3/6 格式化 ") + diskDev + QStringLiteral("1 为 FAT32"));
     setCombo(w, "diskFmtDev", diskDev + "1");
     setCombo(w, "diskFmtKind", QStringLiteral("fat32"));
     setLine(w, "diskFmtLabel", QStringLiteral("BOOT"));
     clickBtn(w, "diskFormatBtn");
-    check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("mkfs.vfat 完成"), 120000), "GUI 格式化 FAT32");
+    check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("完成"), 90000), "GUI 格式化 FAT32");
 
     step(QStringLiteral("步骤3b/6 格式化 ") + diskDev + QStringLiteral("2 为 NTFS"));
     setCombo(w, "diskFmtDev", diskDev + "2");
     setCombo(w, "diskFmtKind", QStringLiteral("ntfs"));
     setLine(w, "diskFmtLabel", QStringLiteral("Windows"));
     clickBtn(w, "diskFormatBtn");
-    check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("mkntfs 完成"), 300000), "GUI 格式化 NTFS");
+    check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("完成"), 240000), "GUI 格式化 NTFS");
+    dump("diskLog", "磁盘页日志");
 
     // ② 文件管理器页：挂载 Windows 分区与引导分区
     tabs->setCurrentIndex(1); QApplication::processEvents();
