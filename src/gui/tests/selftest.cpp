@@ -7,6 +7,7 @@
 #include "MainWindow.h"
 
 #include <QApplication>
+#include <QStorageInfo>
 #include <QFont>
 #include <QTabWidget>
 #include <QSpinBox>
@@ -338,6 +339,39 @@ static int runDiskExtra(const QString &dev)
     fprintf(stdout, "  trim: %s\n", t.toUtf8().constData());
     // loop 设备可能不支持 discard，允许明确报错但不允许崩溃；支持时必须 OK
     check(t.contains("OK") || t.contains("BLKDISCARD"), "磁盘 TRIM BLKDISCARD: " + t);
+    return 0;
+}
+
+// 首次启动失败后的取件模式：不碰引擎，只把 Windows 自己的 Panther 日志打出来。
+// 输出走 console，PVE 截图就能看到，不需要额外通道。
+static void printFileTail(const QString &path, int lines, const QString &title)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) { fprintf(stdout, "---- %s: 打不开 %s ----\n", title.toUtf8().constData(), path.toUtf8().constData()); return; }
+    QString txt = QString::fromUtf8(f.readAll());
+    QStringList l = txt.split('\n');
+    while (l.size() > lines) l.removeFirst();
+    fprintf(stdout, "---- %s (%s, %d 行) ----\n%s\n", title.toUtf8().constData(), path.toUtf8().constData(), int(txt.count('\n')),
+            l.join('\n').toUtf8().constData());
+    fflush(stdout);
+}
+
+static int runWinDiag(const QString &winDev)
+{
+    const QString mp = QStringLiteral("/mnt/win");
+    fprintf(stdout, "walk: 挂载 %s\n", winDev.toUtf8().constData());
+    fprintf(stdout, "mount: %s\n", bk::fsMount(winDev, mp).toUtf8().constData());
+    fprintf(stdout, "remount: %s\n", bk::fsRemountRw(mp).toUtf8().constData());
+    const QString p = mp + "/Windows/Panther";
+    fprintf(stdout, "panther: %s\n", QDir(p).entryList(QDir::Files).join(' ').toUtf8().constData());
+    printFileTail(p + "/setuperr.log", 25, "setuperr.log");
+    printFileTail(p + "/setupact.log", 30, "setupact.log tail");
+    printFileTail(p + "/UnattendGC/setuperr.log", 15, "UnattendGC/setuperr.log");
+    fprintf(stdout, "bcd 存在: %d  bootmgr: %d  winload.exe: %d  winload.efi: %d\n",
+            int(QFile::exists(mp + "/Boot/BCD")), int(QFile::exists(mp + "/bootmgr")),
+            int(QFile::exists(mp + "/Windows/System32/winload.exe")),
+            int(QFile::exists(mp + "/Windows/System32/winload.efi")));
+    fflush(stdout);
     return 0;
 }
 
@@ -802,6 +836,13 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     setLine(w, "fmMountPoint", QStringLiteral("/mnt/win"));
     clickBtn(w, "fmMount");
     check(waitLog(fmlog, QStringLiteral("mounted"), 60000), "GUI 挂载 Windows 分区");
+    if (auto *si = new QStorageInfo(QStringLiteral("/mnt/win")); true) {
+        fprintf(stdout, "  卷大小: total=%lld MiB free=%lld MiB fs=%s\n",
+                (long long)(si->bytesTotal() / 1048576), (long long)(si->bytesAvailable() / 1048576),
+                si->fileSystemType().constData());
+        fflush(stdout);
+        delete si;
+    }
 
     // 内核把卷挂成只读时 mount(2) 仍返回成功，因此按日志文本判断，再走 GUI 的「改回可写」
     if (fmlog && fmlog->toPlainText().contains(QStringLiteral("只读"))) {
@@ -917,6 +958,10 @@ int main(int argc, char **argv)
         int r = runGuiOps(argcAll > 2 ? QString::fromLocal8Bit(argv[2]) : QStringLiteral("/tmp/lbpe-guiops-shots"));
         fprintf(stdout, "== %s: %d failure(s) ==\n", mode.toUtf8().constData(), fails);
         return fails == 0 ? r : 1;
+    }
+    if (mode == "windiag") {
+        runWinDiag(argcAll > 2 ? QString::fromLocal8Bit(argv[2]) : QStringLiteral("/dev/sda2"));
+        return 0;
     }
     if (mode == "gui" || mode == "uefi") {
         int r = mode == "gui" ? runGui(argcAll > 2 ? QString::fromLocal8Bit(argv[2]) : QStringLiteral("/tmp/lbpe-shots")) : runUefi();
