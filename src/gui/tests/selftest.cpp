@@ -15,6 +15,7 @@
 #include <QPushButton>
 #include <QPlainTextEdit>
 #include <QTableWidget>
+#include <QLabel>
 #include <QWidget>
 #include <QDir>
 #include <QPixmap>
@@ -579,6 +580,7 @@ static void autoDialogs()
         if (!m) return;
         if (auto *mb = qobject_cast<QMessageBox *>(m)) {
             if (auto *b = mb->button(QMessageBox::Yes)) b->click();
+            else if (auto *b = mb->defaultButton()) b->click();
             else mb->accept();
         } else if (auto *id = qobject_cast<QInputDialog *>(m)) {
             QString title = id->windowTitle();
@@ -740,20 +742,43 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     autoDialogs();
     auto *tabs = w.findChild<QTabWidget *>();
     if (!tabs) { fprintf(stdout, "  FAIL no tabs\n"); return 1; }
+    auto *banner = new QLabel(&w);
+    banner->setStyleSheet(QStringLiteral("background:#101010;color:#7CFC00;font-size:16px;padding:2px"));
+    banner->setGeometry(0, 0, 1280, 34);
+    banner->show();
+    auto step = [&](const QString &t) {
+        banner->setText(t);
+        banner->raise();
+        fprintf(stdout, "[step] %s\n", t.toUtf8().constData());
+        fflush(stdout);
+        QApplication::processEvents();
+    };
+    auto tail = [&](const char *logName, int lines = 3) {
+        if (auto *l = w.findChild<QPlainTextEdit *>(QLatin1String(logName))) {
+            QStringList all = l->toPlainText().split('\n');
+            while (all.size() > lines) all.removeFirst();
+            fprintf(stdout, "   log: %s\n", all.join(" | ").toUtf8().constData());
+            fflush(stdout);
+        }
+    };
 
     // ① 磁盘页：MBR 布局 + 两个分区格式化
     tabs->setCurrentIndex(2); QApplication::processEvents();
+    step(QStringLiteral("步骤1/6 磁盘页：刷新列表"));
     clickBtn(w, "diskRefresh");
     setCombo(w, "diskMbrDev", diskDev);
+    step(QStringLiteral("步骤2/6 建立 MBR 布局 (") + diskDev + QStringLiteral(")"));
     clickBtn(w, "diskMbrBtn");
     check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("已建立 MBR"), 60000), "GUI 建立 MBR 布局");
 
+    step(QStringLiteral("步骤3/6 格式化 ") + diskDev + QStringLiteral("1 为 FAT32"));
     setCombo(w, "diskFmtDev", diskDev + "1");
     setCombo(w, "diskFmtKind", QStringLiteral("fat32"));
     setLine(w, "diskFmtLabel", QStringLiteral("BOOT"));
     clickBtn(w, "diskFormatBtn");
     check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("mkfs.vfat 完成"), 120000), "GUI 格式化 FAT32");
 
+    step(QStringLiteral("步骤3b/6 格式化 ") + diskDev + QStringLiteral("2 为 NTFS"));
     setCombo(w, "diskFmtDev", diskDev + "2");
     setCombo(w, "diskFmtKind", QStringLiteral("ntfs"));
     setLine(w, "diskFmtLabel", QStringLiteral("Windows"));
@@ -762,6 +787,7 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
 
     // ② 文件管理器页：挂载 Windows 分区与引导分区
     tabs->setCurrentIndex(1); QApplication::processEvents();
+    step(QStringLiteral("步骤4/6 挂载 Windows 与引导分区"));
     auto *fmlog = w.findChild<QPlainTextEdit *>(QLatin1String("fmLog"));
     setCombo(w, "fmDevice", diskDev + "2");
     setLine(w, "fmMountPoint", QStringLiteral("/mnt/win"));
@@ -775,6 +801,7 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
 
     // ③ WIM 页：挂源 ISO，直接把里面的 install.esd 展开到目标分区
     tabs->setCurrentIndex(0); QApplication::processEvents();
+    step(QStringLiteral("步骤5/6 挂载源 ISO 并还原镜像"));
     auto *wlog = w.findChild<QPlainTextEdit *>(QLatin1String("wimLog"));
     setLine(w, "wimIsoDev", isoDev);
     setLine(w, "wimIsoDir", QStringLiteral("/mnt/ltsb"));
@@ -786,10 +813,14 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     fprintf(stdout, "  wim source = %s\n", wimAuto.toUtf8().constData());
     fflush(stdout);
     clickBtn(w, "wimApply");
-    check(waitLog(wlog, QStringLiteral("OK"), 2400000), "GUI 还原 WIM 到分区");
+    step(QStringLiteral("步骤5b/6 正在把 install.esd 展开到 ") + diskDev + QStringLiteral("2 ……"));
+    bool okWim = waitLog(wlog, QStringLiteral("OK"), 2400000);
+    tail("wimLog");
+    check(okWim, "GUI 还原 WIM 到分区");
 
     // ④ UEFI 页：写引导文件 + 重写 BCD 设备元素
     tabs->setCurrentIndex(4); QApplication::processEvents();
+    step(QStringLiteral("步骤6/6 写引导文件并重写 BCD 设备元素"));
     auto *ulog = w.findChild<QPlainTextEdit *>(QLatin1String("uefiLog"));
     setLine(w, "uefiEsp", QStringLiteral("/mnt/esp"));
     setLine(w, "uefiWin", QStringLiteral("/mnt/win"));
