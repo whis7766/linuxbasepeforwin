@@ -487,7 +487,7 @@ QString fsFormat(const QString &partDev, const QString &kind, const QString &lab
         // 只做快速格式化会在卷上留下上一次部署的元数据/位图残影，ntfs3 挂上去后
         // 可能按旧位图判满（apply 报 ENOSPC）。这里改成把卷头卷尾各抹 32MiB 再整卷格式化。
         wipeEdges(partDev, 32ull * 1024 * 1024);
-        args << "-F" << "-f" << "-L" << (label.isEmpty() ? QStringLiteral("Windows") : label) << partDev;
+        args << "-F" << "-f" << "-Q" << "-L" << (label.isEmpty() ? QStringLiteral("Windows") : label) << partDev;
     } else {
         return QStringLiteral("不支持的格式类型: ") + kind;
     }
@@ -500,7 +500,7 @@ QString fsFormat(const QString &partDev, const QString &kind, const QString &lab
     p.setProcessChannelMode(QProcess::MergedChannels);
     p.start(exe, args);
     if (!p.waitForStarted(5000)) return QStringLiteral("无法启动 ") + exe;
-    if (!p.waitForFinished(600000)) { p.kill(); p.waitForFinished(3000); return prog + QStringLiteral(" 超时"); }
+    if (!p.waitForFinished(1800000)) { p.kill(); p.waitForFinished(3000); return prog + QStringLiteral(" 超时"); }
     const QString out = QString::fromLocal8Bit(p.readAll()).trimmed();
     if (p.exitCode() != 0) return QString("%1 失败(rc=%2): %3").arg(prog).arg(p.exitCode()).arg(out.right(400));
     // 回读格式化后的文件系统自报的大小：卷被写成多大于/小于分区，一眼就能看出来

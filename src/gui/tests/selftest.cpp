@@ -780,8 +780,9 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     banner->setStyleSheet(QStringLiteral("background:#101010;color:#7CFC00;font-size:16px;padding:2px"));
     banner->setGeometry(0, 0, 1280, 34);
     banner->show();
+    QString volInfo;
     auto step = [&](const QString &t) {
-        banner->setText(t);
+        banner->setText(volInfo.isEmpty() ? t : t + volInfo);
         banner->raise();
         fprintf(stdout, "[step] %s\n", t.toUtf8().constData());
         fflush(stdout);
@@ -894,7 +895,7 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
         QApplication::processEvents();
     }
     step(QStringLiteral("步骤5b/6 正在把 install.esd 展开到 ") + diskDev + QStringLiteral("2 ……"));
-    bool okWim = waitLog(wlog, QStringLiteral("OK"), 2400000);
+    bool okWim = waitLog(wlog, QStringLiteral("OK"), 1500000);
     tail("wimLog");
     if (!okWim && wlog) {
         QStorageInfo si(QStringLiteral("/mnt/win"));
@@ -902,6 +903,15 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
                                   .arg(si.bytesTotal() / 1048576).arg(si.bytesAvailable() / 1048576));
     }
     check(okWim, "GUI 还原 WIM 到分区");
+    if (!okWim && wlog) {
+        // 失败时把磁盘页/文件管理器页的日志抄到当前可见的日志框里，
+        // 否则只能等 40 分钟后的 console 回显才能看到上游到底哪一步错了。
+        for (const char *n : {"diskLog", "fmLog"}) {
+            if (auto *l = w.findChild<QPlainTextEdit *>(QLatin1String(n)))
+                wlog->appendPlainText(QStringLiteral("==== %1 ====\n%2").arg(QLatin1String(n), l->toPlainText()));
+        }
+        QApplication::processEvents();
+    }
 
     // ④ UEFI 页：写引导文件 + 重写 BCD 设备元素
     tabs->setCurrentIndex(4); QApplication::processEvents();
