@@ -724,9 +724,10 @@ static void setCombo(QWidget &w, const char *name, const QString &v)
 
 static int runDeployGui(const QString &diskDev, const QString &isoDev, const QString &shotDir)
 {
-    char a0[] = "lbpe-selftest", a1[] = "-platform", a2[] = "offscreen";
-    char *args[] = {a0, a1, a2, nullptr};
-    int argc = 3;
+    // 平台由 QT_QPA_PLATFORM 决定：实机是 linuxfb（真屏幕），宿主自检可传 offscreen
+    char a0[] = "lbpe-selftest";
+    char *args[] = {a0, nullptr};
+    int argc = 1;
     QApplication app(argc, args);
     QFont base = app.font();
     base.setFamilies({QStringLiteral("WenQuanYi Zen Hei"), QStringLiteral("Noto Sans CJK SC"), QStringLiteral("DejaVu Sans")});

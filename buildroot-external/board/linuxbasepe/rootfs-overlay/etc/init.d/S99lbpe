@@ -32,6 +32,17 @@ case "$1" in
           mount -t ntfs3 -o ro "$SRC" /mnt/src 2>/dev/null || mount -t ntfs3 "$SRC" /mnt/src 2>/dev/null || true
         fi
         /usr/bin/lbpe-selftest deploy "$WIM" "$IDX" "$WP" "$EP" > /tmp/lbpe-st.log 2>&1
+      elif [ "$ST" = "deploygui" ]; then
+        # 全流程走 GUI 代码路径：真按钮点击完成分区/格式化/挂载/还原/引导修复
+        #   lbpe.selftest=deploygui lbpe.disk=/dev/sda lbpe.iso=/dev/sr1 lbpe.shots=/tmp/deploygui-shots
+        DISK=$(sed -n 's/.*lbpe\.disk=\([^ ]*\).*/\1/p' /proc/cmdline)
+        ISO=$(sed -n 's/.*lbpe\.iso=\([^ ]*\).*/\1/p' /proc/cmdline)
+        SHOTS=$(sed -n 's/.*lbpe\.shots=\([^ ]*\).*/\1/p' /proc/cmdline)
+        [ -z "$DISK" ] && DISK=/dev/sda
+        [ -z "$ISO" ] && ISO=/dev/sr1
+        [ -z "$SHOTS" ] && SHOTS=/tmp/deploygui-shots
+        export QT_QPA_PLATFORM=linuxfb QT_QPA_FONTDIR=/usr/share/fonts XDG_RUNTIME_DIR=/tmp
+        /usr/bin/lbpe-selftest deploygui "$DISK" "$ISO" "$SHOTS" > /tmp/lbpe-st.log 2>&1
       else
         /usr/bin/lbpe-selftest "$ST" > /tmp/lbpe-st.log 2>&1
       fi
