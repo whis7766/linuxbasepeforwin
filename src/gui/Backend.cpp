@@ -492,6 +492,24 @@ QString fsFormat(const QString &partDev, const QString &kind, const QString &lab
     } else {
         return QStringLiteral("不支持的格式类型: ") + kind;
     }
+    // 诊断用：设备大小 + /proc/partitions 现场，格式化失败时能看出卷到底多大
+    QString diag;
+    {
+        quint64 bytes = 0;
+        int fd = openDev(partDev, O_RDONLY);
+        if (fd >= 0) {
+            if (ioctl(fd, BLKGETSIZE64, &bytes) != 0) bytes = 0;
+            close(fd);
+        }
+        QFile pp(QStringLiteral("/proc/partitions"));
+        QString partTxt;
+        if (pp.open(QIODevice::ReadOnly)) {
+            partTxt = QString::fromLocal8Bit(pp.readAll()).split('\n')
+                          .filter(QRegularExpression(QStringLiteral("sda"))).join(';');
+            pp.close();
+        }
+        diag = QStringLiteral(" 设备=%1MiB [%2]").arg(bytes / (1024 * 1024)).arg(partTxt.trimmed());
+    }
     // PE 里这些工具装在 /sbin 或 /usr/sbin，GUI 进程的 PATH 不一定包含它们
     QString exe;
     const QStringList cands = {"/sbin/" + prog, "/usr/sbin/" + prog, "/bin/" + prog, "/usr/bin/" + prog};
@@ -508,16 +526,18 @@ QString fsFormat(const QString &partDev, const QString &kind, const QString &lab
     while (p.state() != QProcess::NotRunning) {
         p.waitForFinished(200);
         out += QString::fromLocal8Bit(p.readAll());
-        if (et.elapsed() > 1800000) {
+        const int limit = (kind == QStringLiteral("ntfs")) ? 90 : 600;
+        if (et.elapsed() > limit * 1000) {
             p.kill();
             p.waitForFinished(3000);
-            return prog + QStringLiteral(" 超时（已跑 %1s，尾部输出: %2）")
-                       .arg(et.elapsed() / 1000).arg(out.right(300));
+            return QStringLiteral("%1 超时（已跑 %2s，尾部输出: %3）%4")
+                       .arg(prog).arg(et.elapsed() / 1000).arg(out.right(300)).arg(diag);
         }
     }
     out += QString::fromLocal8Bit(p.readAll());
     out = out.trimmed();
-    if (p.exitCode() != 0) return QString("%1 失败(rc=%2): %3").arg(prog).arg(p.exitCode()).arg(out.right(400));
+    if (p.exitCode() != 0)
+        return QString("%1 失败(rc=%2): %3%4").arg(prog).arg(p.exitCode()).arg(out.right(400)).arg(diag);
     // 回读格式化后的文件系统自报的大小：卷被写成多大于/小于分区，一眼就能看出来
     quint64 fsSectors = 0;
     if (int fd = openDev(partDev, O_RDONLY); fd >= 0) {
