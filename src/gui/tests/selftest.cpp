@@ -826,7 +826,7 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     setCombo(w, "diskFmtKind", QStringLiteral("fat32"));
     setLine(w, "diskFmtLabel", QStringLiteral("BOOT"));
     clickBtn(w, "diskFormatBtn");
-    check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("完成"), 90000), "GUI 格式化 FAT32");
+    check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("mkfs.vfat 完成"), 900000), "GUI 格式化 FAT32");
 
     volInfo = QStringLiteral("FAT32: ") + lastLine("diskLog");
     step(QStringLiteral("步骤3b/6 格式化 ") + diskDev + QStringLiteral("2 为 NTFS"));
@@ -834,7 +834,9 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     setCombo(w, "diskFmtKind", QStringLiteral("ntfs"));
     setLine(w, "diskFmtLabel", QStringLiteral("Windows"));
     clickBtn(w, "diskFormatBtn");
-    check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("完成"), 240000), "GUI 格式化 NTFS");
+    // 注意：不能只等 "完成"，FAT32 那一行的 "完成" 会让匹配立刻返回，NTFS 还在写的时候就去 mount，
+    // mount 会以 EINVAL 失败，后续 apply 就落到内存 rootfs 上并报 ENOSPC。
+    check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("mkntfs 完成"), 900000), "GUI 格式化 NTFS");
     dump("diskLog", "磁盘页日志");
 
     volInfo = QStringLiteral("NTFS: ") + lastLine("diskLog");
@@ -845,7 +847,12 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     setCombo(w, "fmDevice", diskDev + "2");
     setLine(w, "fmMountPoint", QStringLiteral("/mnt/win"));
     clickBtn(w, "fmMount");
-    check(waitLog(fmlog, QStringLiteral("mounted"), 60000), "GUI 挂载 Windows 分区");
+    check(waitLog(fmlog, QStringLiteral("mounted ntfs3"), 120000), "GUI 挂载 Windows 分区");
+    if (!fmlog || !fmlog->toPlainText().contains(QStringLiteral("mounted ntfs3"))) {
+        step(QStringLiteral("目标卷没有挂上 NTFS，终止本轮部署（避免写到内存 rootfs）"));
+        dump("fmLog", "文件管理器日志");
+        return 0;
+    }
     if (auto *si = new QStorageInfo(QStringLiteral("/mnt/win")); true) {
         fprintf(stdout, "  卷大小: total=%lld MiB free=%lld MiB fs=%s\n",
                 (long long)(si->bytesTotal() / 1048576), (long long)(si->bytesAvailable() / 1048576),
