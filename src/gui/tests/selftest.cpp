@@ -844,6 +844,12 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     clickBtn(w, "uefiRepair");
     check(waitLog(ulog, QStringLiteral("BCD 超时"), 300000), "GUI 修复引导 + 重写 BCD");
     fprintf(stdout, "---- 引导修复日志 ----\n%s\n", ulog->toPlainText().toUtf8().constData());
+    for (const QString &p : {QStringLiteral("/mnt/esp/EFI/Microsoft/Boot/bootmgfw.efi"),
+                             QStringLiteral("/mnt/esp/EFI/Microsoft/Boot/BCD"),
+                             QStringLiteral("/mnt/win/Windows/System32/winload.efi"),
+                             QStringLiteral("/mnt/win/Windows/System32/ntoskrnl.exe")}) {
+        check(QFile::exists(p), QStringLiteral("部署产物存在 ") + p);
+    }
 
     // ⑤ 每页留一张实机截图
     QDir().mkpath(shotDir);

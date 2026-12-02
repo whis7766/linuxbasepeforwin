@@ -1265,9 +1265,13 @@ static QString bcdPartitionDeviceHexMbr(quint32 diskSig, quint32 startByte)
 {
     QByteArray d(0x58, '\0');
     d[0x10] = char(0x06);          // 设备类型：分区
-    d[0x18] = char(0x48);
+    d[0x18] = char(0x48);          // 元素长度 0x48
     d[0x34] = char(0x01);          // 分区表类型：MBR
-    memcpy(d.data() + 0x22, &startByte, 4);   // 分区起始（字节偏移）
+    // 0x20 起是 8 字节「分区起始字节偏移」（与 GPT 版 0x20 的分区 GUID 同一个槽位）。
+    // 早期只写 0x22 起的 4 字节，等于把偏移左移 16 位 —— bootmgr 会去读错的分区，
+    // 报 0xc0000225 + \Windows\system32\winload.efi 丢失。
+    quint64 off = startByte;
+    memcpy(d.data() + 0x20, &off, 8);
     memcpy(d.data() + 0x38, &diskSig, 4);     // 磁盘签名
     return QString::fromLatin1(d.toHex());
 }
