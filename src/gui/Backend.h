@@ -50,6 +50,7 @@ QString windowsBootRepair(const QString &espMount, const QString &winMount);
 
 // NTFS via mount(2) + xattr syscalls
 QString fsMount(const QString &dev, const QString &dir);
+QString fsRemountRw(const QString &dir);
 QString isoMount(const QString &dev, const QString &dir);
 QString fsUnmount(const QString &dir);
 QString fsAttrGet(const QString &path);

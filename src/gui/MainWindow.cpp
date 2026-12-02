@@ -349,10 +349,12 @@ QWidget *MainWindow::buildFileManagerPage()
     auto *mnt = actBtn(QStringLiteral("挂载"), QStringLiteral("mount(2) 挂载 NTFS 到挂载点"));
     mnt->setObjectName(QStringLiteral("fmMount"));
     auto *umnt = actBtn(QStringLiteral("卸载"), QStringLiteral("卸载挂载点"));
+    auto *rwb = actBtn(QStringLiteral("改回可写"), QStringLiteral("MS_REMOUNT：内核把卷降级为只读后恢复写权限"));
+    rwb->setObjectName(QStringLiteral("fmRw"));
     auto *mrow = new QHBoxLayout;
     mrow->addWidget(new QLabel(QStringLiteral("分区"))); mrow->addWidget(dev, 1);
     mrow->addWidget(new QLabel(QStringLiteral("挂载点"))); mrow->addWidget(dir, 1);
-    mrow->addWidget(mnt); mrow->addWidget(umnt);
+    mrow->addWidget(mnt); mrow->addWidget(umnt); mrow->addWidget(rwb);
     auto *gMnt = group(QStringLiteral("挂载"));
     gMnt->layout()->addLayout(mrow);
     lay->addWidget(gMnt);
@@ -412,6 +414,10 @@ QWidget *MainWindow::buildFileManagerPage()
         QString r = bk::fsUnmount(t);
         fmlog->appendPlainText(r);
         if (r.startsWith("unmounted")) gotoPath(QStringLiteral("/mnt"));
+    });
+    connect(rwb, &QPushButton::clicked, page, [=]() {
+        QString t = dir->text();
+        fmlog->appendPlainText(bk::fsRemountRw(t));
     });
     connect(tree, &QTreeView::doubleClicked, page, [=](const QModelIndex &ix) {
         if (model->isDir(ix)) gotoPath(model->filePath(ix));

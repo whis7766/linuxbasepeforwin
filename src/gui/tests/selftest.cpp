@@ -803,6 +803,14 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     clickBtn(w, "fmMount");
     check(waitLog(fmlog, QStringLiteral("mounted"), 60000), "GUI 挂载 Windows 分区");
 
+    // 内核把卷挂成只读时 mount(2) 仍返回成功，因此按日志文本判断，再走 GUI 的「改回可写」
+    if (fmlog && fmlog->toPlainText().contains(QStringLiteral("只读"))) {
+        step(QStringLiteral("步骤4b/6 Windows 分区被挂成只读 → 点「改回可写」"));
+        clickBtn(w, "fmRw");
+        check(waitLog(fmlog, QStringLiteral("remounted rw"), 60000), "GUI 改回可写");
+        tail("fmLog", 4);
+    }
+
     setCombo(w, "fmDevice", diskDev + "1");
     setLine(w, "fmMountPoint", QStringLiteral("/mnt/esp"));
     clickBtn(w, "fmMount");
@@ -845,6 +853,20 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
         QString safe = tabs->tabText(i);
         safe.replace(QRegularExpression("[^\\p{L}\\p{N}]+"), "_");
         w.grab().save(QString("%1/%2_%3.png").arg(shotDir).arg(i, 2, 10, QChar('0')).arg(safe));
+    }
+
+    // ⑥ 把四个日志全文落到引导分区上：VM 断电后 RAM 盘就没了，
+    //    留一份文本才能在下次启动（或 Windows 侧）看到完整过程。
+    const QString keep = QStringLiteral("/mnt/esp/lbpe-deploy.log");
+    QFile kf(keep);
+    if (kf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        for (const char *n : {"diskLog", "fmLog", "wimLog", "uefiLog"}) {
+            if (auto *l = w.findChild<QPlainTextEdit *>(QLatin1String(n)))
+                kf.write(QStringLiteral("==== %1 ====\n%2\n").arg(QLatin1String(n), l->toPlainText()).toUtf8());
+        }
+        kf.close();
+        fprintf(stdout, "[log] 已写入 %s\n", keep.toUtf8().constData());
+        fflush(stdout);
     }
     return 0;
 }

@@ -130,6 +130,17 @@ QString wimApply(const QString &wim, int index, const QString &dest, LogFn log)
         // 目标文件系统不支持安全描述符时，退回不还原 ACL。
         r = wimlib_extract_image(w, index, t.constData(), WIMLIB_EXTRACT_FLAG_NO_ACLS);
     }
+    if (r) {
+        // 内核把目标卷降级成只读时，wimlib 的报错是 "Read-only file system"。
+        // 这种失败是可恢复的：MS_REMOUNT 要回写权限后重来一次。
+        fflush(stderr);
+        if (ef) { fseek(ef, 0, SEEK_SET); char b[16384]; size_t n = fread(b, 1, sizeof b, ef);
+                  if (n && QByteArray(b, int(n)).contains("Read-only")) {
+                      QString rw = fsRemountRw(dest);
+                      if (log) log(QStringLiteral("[remount] ") + rw);
+                      if (rw.startsWith("remounted")) r = wimlib_extract_image(w, index, t.constData(), 0);
+                  } }
+    }
 
     if (ef) {
         fflush(stderr);
@@ -1384,15 +1395,39 @@ QString uefiDrvOrder()
 }
 
 // ---------------- NTFS (mount(2) + xattr) ----------------
+
+// 写探针：在挂载点上真建一个文件再删掉。ntfs3 在内核判定卷"需要修复"
+// 时会静默把卷挂成只读，mount(2) 依然返回 0；不探一次，后面 wimlib 展开
+// 才会以 "Read-only file system" 失败，定位成本很高。
+static QString writeProbe(const QString &dir, QString *out)
+{
+    const QString p = dir + "/.lbpe-rw-probe";
+    QFile f(p);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (out) *out = p;
+        return QStringLiteral("挂载点只读（EBUSY/EROFS）：") + p;
+    }
+    f.write("ok");
+    f.close();
+    QFile::remove(p);
+    return QString();
+}
+
 QString fsMount(const QString &dev, const QString &dir)
 {
     QDir().mkpath(dir);
     QByteArray s = dev.toUtf8(), t = dir.toUtf8();
-    if (mount(s.constData(), t.constData(), "ntfs3", 0, nullptr) == 0) return QString("mounted ntfs3");
+    if (mount(s.constData(), t.constData(), "ntfs3", 0, nullptr) == 0) {
+        QString why; if (writeProbe(dir, &why).isEmpty()) return QString("mounted ntfs3");
+        return QStringLiteral("mounted ntfs3，但") + why;
+    }
     const int first = errno;
-    // ntfs3 拒绝脏卷时用 force 重试（Windows 未正常关机后的常见状态）。
-    if (mount(s.constData(), t.constData(), "ntfs3", 0, "force") == 0)
-        return QString("mounted ntfs3 (force)");
+    // ntfs3 拒绝脏卷时用 force 重试（Windows 未正常关机后的常见状态），
+    // force 同时会把卷按可写方式打开。
+    if (mount(s.constData(), t.constData(), "ntfs3", 0, "force") == 0) {
+        QString why; if (writeProbe(dir, &why).isEmpty()) return QString("mounted ntfs3 (force)");
+        return QStringLiteral("mounted ntfs3 (force)，但") + why;
+    }
     // ESP / U 盘通常是 FAT32：ntfs3 必然失败，这时改按 vfat 挂载（UEFI 引导修复需要它）。
     if (mount(s.constData(), t.constData(), "vfat", 0, nullptr) == 0)
         return QString("mounted vfat");
@@ -1400,6 +1435,18 @@ QString fsMount(const QString &dev, const QString &dir)
         return QString("mounted exfat");
     errno = first;
     return err("mount ntfs3/vfat/exfat");
+}
+
+// 把已挂载的卷强行改回可写：内核把卷降级为只读后，需要 MS_REMOUNT 才能恢复。
+QString fsRemountRw(const QString &dir)
+{
+    if (dir.isEmpty()) return QStringLiteral("挂载点不能为空");
+    if (mount(nullptr, dir.toUtf8().constData(), nullptr, MS_REMOUNT, nullptr) == 0) {
+        QString why;
+        if (writeProbe(dir, &why).isEmpty()) return QStringLiteral("remounted rw");
+        return QStringLiteral("remount rw 后仍不可写：") + why;
+    }
+    return err("remount rw");
 }
 
 // 挂载源 ISO：Windows 官方 ISO 多为 UDF，先 udf 再退回 iso9660。
