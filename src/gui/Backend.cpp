@@ -35,6 +35,11 @@
 
 namespace bk {
 
+static QString partitionDeviceHex(const QString &partDev);
+QString partitionDeviceHexOf(const QString &partDev);
+QString diskMbrSummary(const QString &diskDev);
+QString readSectorHex(const QString &dev, quint64 off, int len);
+
 static QString err(const char *op) { return QString("%1 failed: %2").arg(op, strerror(errno)); }
 
 // ---------------- WIM (libwim) ----------------
@@ -474,6 +479,41 @@ static void wipeEdges(const QString &partDev, quint64 span)
         pwriteAll(fd, zero.constData(), size_t(zero.size()), off_t(off));
     ioctl(fd, BLKFLSBUF, 0);
     close(fd);
+}
+
+// 诊断：读任意偏移的一段原始字节，十六进制返回（定位引导扇区/BPB 用）
+QString readSectorHex(const QString &dev, quint64 off, int len)
+{
+    int fd = openDev(dev, O_RDONLY);
+    if (fd < 0) return err("open");
+    QByteArray b(len, '\0');
+    bool ok = preadAll(fd, b.data(), size_t(len), off_t(off));
+    close(fd);
+    if (!ok) return err("pread");
+    return QString::fromLatin1(b.toHex());
+}
+
+QString partitionDeviceHexOf(const QString &partDev) { return partitionDeviceHex(partDev); }
+
+QString diskMbrSummary(const QString &diskDev)
+{
+    int fd = openDev(diskDev, O_RDONLY);
+    if (fd < 0) return err("open");
+    unsigned char sec[512]{};
+    bool ok = preadAll(fd, sec, 512, 0);
+    close(fd);
+    if (!ok) return err("pread");
+    quint32 sig = 0; memcpy(&sig, sec + 0x1B8, 4);
+    QString out = QString("MBR 签名 %1（0x1B8=%2）").arg(sig).arg(QString("%1").arg(sig, 8, 16, QChar('0')));
+    for (int i = 0; i < 4; ++i) {
+        const unsigned char *e = sec + 0x1BE + 16 * i;
+        if (!e[4]) continue;
+        quint32 lba = 0, cnt = 0; memcpy(&lba, e + 8, 4); memcpy(&cnt, e + 12, 4);
+        out += QString("\n  项%1 标志=0x%2 类型=0x%3 起LBA=%4 扇区数=%5 起字节=%6")
+                   .arg(i + 1).arg(e[0], 2, 16, QChar('0')).arg(e[4], 2, 16, QChar('0'))
+                   .arg(lba).arg(cnt).arg(quint64(lba) * 512);
+    }
+    return out;
 }
 
 QString fsFormat(const QString &partDev, const QString &kind, const QString &label)
@@ -1496,10 +1536,10 @@ QString biosBootInstall(const QString &winMount, const QString &isoMount)
     steps << "BCD 显示顺序 " + bcdSetElement(bcdPath, QString::fromUtf8(bm), "24000001", 7, QString::fromUtf8(os));
     steps << "BCD 超时 " + bcdSetElement(bcdPath, QString::fromUtf8(bm), "25000004", 3, QStringLiteral("1e000000"));
 
-    // ③ VBR 换成 bootmgr 装载器（取自源 ISO 的 boot/etfsboot.com）
-    const QString etfs = isoMount + "/boot/etfsboot.com";
-    steps << (QFile::exists(etfs) ? patchNtfsVbr(winDev, etfs)
-                                  : QStringLiteral("找不到 ") + etfs + "，未改写 VBR");
+    // ③ 磁盘 VBR：不能用 etfsboot.com（那是 El Torito 光盘装载器，硬盘启动会跑飞）。
+    //    真正的硬盘 VBR 需要 bootmgr 的 FAT/NTFS 装载代码，这里先不动原 VBR，避免把卷写坏。
+    Q_UNUSED(isoMount)
+    steps << QStringLiteral("VBR 保持原样（etfsboot.com 是光盘专用装载器，不能当硬盘 VBR 用）");
     // ④ MBR 引导代码
     steps << (diskDev.isEmpty() ? QStringLiteral("无法定位整盘设备，未写 MBR 代码") : writeMbrCode(diskDev));
     sync();

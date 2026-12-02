@@ -17,6 +17,10 @@ QString diskList();
 QStringList blockDevices();
 QString diskPartition(const QString &dev, int pno, quint64 startSector, quint64 endSector);
 QString diskLayoutMbr(const QString &dev, int bootMiB);
+// 诊断：整盘 MBR 摘要（签名 + 四个分区项）与某分区的 BCD device 元素 hex
+QString diskMbrSummary(const QString &diskDev);
+QString partitionDeviceHexOf(const QString &partDev);
+QString readSectorHex(const QString &dev, quint64 off, int len);
 QString fsFormat(const QString &partDev, const QString &kind, const QString &label);
 QString nvmeSanitize(const QString &dev, int action);
 QString nvmeSanitizeLog(const QString &dev);

@@ -356,6 +356,46 @@ static void printFileTail(const QString &path, int lines, const QString &title)
     fflush(stdout);
 }
 
+// 引导诊断：把 MBR / 分区偏移 / ESP 与 NTFS 两边 BCD 的设备元素 / 卷引导扇区原始字节都打出来，
+// 用来判定 0xc0000225 到底是「设备元素指错分区」还是「卷/文件本身有问题」。
+static int runBootDiag()
+{
+    const QString esp = QStringLiteral("/mnt/esp");
+    const QString win = QStringLiteral("/mnt/win");
+    fprintf(stdout, "mbr:\n%s\n", bk::diskMbrSummary(QStringLiteral("/dev/sda")).toUtf8().constData());
+    fprintf(stdout, "esp mount: %s\n", bk::fsMount(QStringLiteral("/dev/sda1"), esp).toUtf8().constData());
+    fprintf(stdout, "win mount: %s\n", bk::fsMount(QStringLiteral("/dev/sda2"), win).toUtf8().constData());
+
+    fprintf(stdout, "期望 device hex:\n  esp %s\n  win %s\n",
+            bk::partitionDeviceHexOf(QStringLiteral("/dev/sda1")).toUtf8().constData(),
+            bk::partitionDeviceHexOf(QStringLiteral("/dev/sda2")).toUtf8().constData());
+
+    for (const QString &bcdPath : {esp + QStringLiteral("/EFI/Microsoft/Boot/BCD"),
+                                   win + QStringLiteral("/Boot/BCD")}) {
+        fprintf(stdout, "-- %s 存在=%d\n", bcdPath.toUtf8().constData(), int(QFile::exists(bcdPath)));
+        for (const char *g : {"{bootmgr}", "{default}"}) {
+            for (const char *e : {"11000001", "21000001", "12000002", "22000002", "25000004"}) {
+                if (e[0] == '2' && e[3] == '4' && QString(g) == QStringLiteral("{default}")) continue;
+                fprintf(stdout, "   %s %s = %s\n", g, e,
+                        bk::bcdGetElement(bcdPath, QString::fromUtf8(g), QString::fromUtf8(e))
+                            .replace('\n', ' ').toUtf8().constData());
+            }
+        }
+    }
+    fprintf(stdout, "ntfs 引导扇区 0x00..0x60: %s\n",
+            bk::readSectorHex(QStringLiteral("/dev/sda2"), 0, 0x60).toUtf8().constData());
+    for (const QString &p : {esp + QStringLiteral("/EFI/Microsoft/Boot/bootmgfw.efi"),
+                             esp + QStringLiteral("/EFI/Boot/BOOTX64.EFI"),
+                             win + QStringLiteral("/bootmgr"),
+                             win + QStringLiteral("/Windows/System32/winload.efi"),
+                             win + QStringLiteral("/Windows/System32/winload.exe"),
+                             win + QStringLiteral("/Windows/System32/ntoskrnl.exe")}) {
+        fprintf(stdout, "存在 %d  %s\n", int(QFile::exists(p)), p.toUtf8().constData());
+    }
+    fflush(stdout);
+    return 0;
+}
+
 static int runWinDiag(const QString &winDev)
 {
     const QString mp = QStringLiteral("/mnt/win");
@@ -1036,6 +1076,7 @@ int main(int argc, char **argv)
         fprintf(stdout, "== %s: %d failure(s) ==\n", mode.toUtf8().constData(), fails);
         return fails == 0 ? r : 1;
     }
+    if (mode == "bootdiag") { runBootDiag(); return 0; }
     if (mode == "windiag") {
         runWinDiag(argcAll > 2 ? QString::fromLocal8Bit(argv[2]) : QStringLiteral("/dev/sda2"));
         return 0;
