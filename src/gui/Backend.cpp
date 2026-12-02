@@ -35,6 +35,7 @@
 
 namespace bk {
 
+static bool mbrInfoOfPartition(const QString &partDev, quint32 *diskSig, quint32 *startByte);
 static QString partitionDeviceHex(const QString &partDev);
 QString partitionDeviceHexOf(const QString &partDev);
 QString diskMbrSummary(const QString &diskDev);
@@ -516,6 +517,43 @@ QString diskMbrSummary(const QString &diskDev)
     return out;
 }
 
+// 修 BPB 里的磁盘几何：mkntfs/mkfs.vfat 在 PE 里拿不到父盘几何，会把每磁道扇区数、
+// 磁头数、隐藏扇区留成 0。Windows 的 bootmgr/winload 对 MBR 盘是要看这几个字段的
+// （mkntfs 自己也会警告 "Windows will not be able to boot from this device"），
+// 留 0 的典型后果就是启动时 0xc0000225。
+static QString patchBpbGeometry(const QString &partDev)
+{
+    quint32 sig = 0, startByte = 0;
+    if (!mbrInfoOfPartition(partDev, &sig, &startByte))
+        return QStringLiteral("读不到分区起始扇区，跳过 BPB 几何");
+    const quint32 startLba = startByte / 512;
+    int fd = openDev(partDev, O_RDWR);
+    if (fd < 0) return err("open");
+    unsigned char sec[512]{};
+    if (!preadAll(fd, sec, 512, 0)) { close(fd); return err("读引导扇区"); }
+    if (sec[510] != 0x55 || sec[511] != 0xAA) { close(fd); return QStringLiteral("引导扇区签名不是 55AA"); }
+    quint64 bytes = 0;
+    if (ioctl(fd, BLKGETSIZE64, &bytes) != 0 || bytes < 1ull << 20) { close(fd); return err("BLKGETSIZE64"); }
+
+    auto setGeo = [&](unsigned char *b) {
+        b[0x18] = 63; b[0x19] = 0;        // 每磁道 63 扇区
+        b[0x1A] = 0xFF; b[0x1B] = 0;      // 255 个磁头
+        memcpy(b + 0x1C, &startLba, 4);   // 隐藏扇区 = 分区起始 LBA
+    };
+    setGeo(sec);
+    if (!pwriteAll(fd, sec, 512, 0)) { close(fd); return err("写引导扇区"); }
+
+    // NTFS 有卷尾备份引导扇区，一起改，避免 bootmgr 校验到不一致
+    unsigned char tail[512]{};
+    if (preadAll(fd, tail, 512, off_t(bytes - 512)) && tail[510] == 0x55 && tail[511] == 0xAA) {
+        setGeo(tail);
+        pwriteAll(fd, tail, 512, off_t(bytes - 512));
+    }
+    ioctl(fd, BLKFLSBUF, 0);
+    close(fd);
+    return QString("BPB 几何已修正：63 扇区/磁道、255 磁头、隐藏扇区 %1").arg(startLba);
+}
+
 QString fsFormat(const QString &partDev, const QString &kind, const QString &label)
 {
     QString prog;
@@ -578,6 +616,7 @@ QString fsFormat(const QString &partDev, const QString &kind, const QString &lab
     out = out.trimmed();
     if (p.exitCode() != 0)
         return QString("%1 失败(rc=%2): %3%4").arg(prog).arg(p.exitCode()).arg(out.right(400)).arg(diag);
+    const QString geo = patchBpbGeometry(partDev);
     // 回读格式化后的文件系统自报的大小：卷被写成多大于/小于分区，一眼就能看出来
     quint64 fsSectors = 0;
     if (int fd = openDev(partDev, O_RDONLY); fd >= 0) {
@@ -597,7 +636,7 @@ QString fsFormat(const QString &partDev, const QString &kind, const QString &lab
     }
     QString size = fsSectors ? QStringLiteral("，卷 %1 GiB").arg(double(fsSectors) * 512.0 / 1073741824.0, 0, 'f', 1)
                              : QStringLiteral("，卷大小未知");
-    return QString("%1 完成: %2%3").arg(prog, partDev, size);
+    return QString("%1 完成: %2%3，%4").arg(prog, partDev, size, geo);
 }
 
 QString nvmeSanitize(const QString &dev, int action){
