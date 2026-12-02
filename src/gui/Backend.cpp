@@ -267,6 +267,17 @@ static bool pwriteAll(int fd, const void *buf, size_t n, off_t off)
     return true;
 }
 
+static bool preadAll(int fd, void *buf, size_t n, off_t off)
+{
+    char *p = static_cast<char *>(buf);
+    while (n) {
+        ssize_t r = pread(fd, p, n, off);
+        if (r <= 0) return false;
+        p += r; n -= size_t(r); off += r;
+    }
+    return true;
+}
+
 QString diskPartition(const QString &dev, int pno, quint64 startSector, quint64 endSector)
 {
     if (isPartitionDev(dev)) return err("目标是分区，请选择整块磁盘");
@@ -1297,6 +1308,130 @@ static QString partitionDeviceHex(const QString &partDev)
     quint32 sig = 0, off = 0;
     if (mbrInfoOfPartition(partDev, &sig, &off)) return bcdPartitionDeviceHexMbr(sig, off);
     return QString();
+}
+
+
+// ---------------- BIOS(MBR) 引导 ----------------
+// 16 位装载器：扫描分区表找激活项 → INT13 扩展读该分区 VBR 到 0:0x7c00 → 跳转执行。
+// 0x7C00 处的原始副本先把整个扇区搬到 0:0x0600 再从那里跑，否则读进来的 VBR 会覆盖
+// 正在执行的代码。装载器本身只有 153 字节，安全落在 0..0x1B7 的引导代码区。
+static const unsigned char kMbrCode[] = {
+    0xfa, 0x31, 0xc0, 0x8e, 0xd0, 0xbc, 0x00, 0x7c, 0xfb, 0x31, 0xc0, 0x8e,
+    0xd8, 0x8e, 0xc0, 0xbe, 0x00, 0x7c, 0xbf, 0x00, 0x06, 0xb9, 0x00, 0x01,
+    0xf3, 0xa5, 0xea, 0x1f, 0x06, 0x00, 0x00, 0x52, 0xbe, 0xbe, 0x7c, 0xb9,
+    0x04, 0x00, 0x80, 0x3c, 0x80, 0x74, 0x08, 0x83, 0xc6, 0x10, 0xe2, 0xf6,
+    0xbe, 0xbe, 0x7c, 0x66, 0x8b, 0x44, 0x08, 0xbf, 0x00, 0x70, 0xc6, 0x05,
+    0x10, 0xc6, 0x45, 0x01, 0x00, 0xc7, 0x45, 0x02, 0x01, 0x00, 0xc7, 0x45,
+    0x04, 0x00, 0x7c, 0xc7, 0x45, 0x06, 0x00, 0x00, 0x66, 0x89, 0x45, 0x08,
+    0x66, 0xc7, 0x45, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x5a, 0xbe, 0x00, 0x70,
+    0xb4, 0x42, 0xcd, 0x13, 0x72, 0x05, 0xea, 0x00, 0x7c, 0x00, 0x00, 0xbe,
+    0x7e, 0x06, 0xac, 0x84, 0xc0, 0x74, 0x09, 0xb4, 0x0e, 0xbb, 0x07, 0x00,
+    0xcd, 0x10, 0xeb, 0xf2, 0xeb, 0xfe, 0x4d, 0x42, 0x52, 0x3a, 0x20, 0x6e,
+    0x6f, 0x20, 0x61, 0x63, 0x74, 0x69, 0x76, 0x65, 0x20, 0x70, 0x61, 0x72,
+    0x74, 0x69, 0x74, 0x69, 0x6f, 0x6e, 0x0d, 0x0a, 0x00,
+};
+
+// 整盘设备：/dev/sda2 -> /dev/sda（走 /sys/class/block 的真实路径）
+static QString diskOfPartition(const QString &partDev)
+{
+    const QString p = QStringLiteral("/sys/class/block/%1").arg(QFileInfo(partDev).fileName());
+    const QString real = QFileInfo(p).canonicalFilePath();
+    if (real.isEmpty()) return QString();
+    return QStringLiteral("/dev/") + QFileInfo(QFileInfo(real).path()).fileName();
+}
+
+// 往 LBA0 写引导代码（保留分区表、磁盘签名、55AA）
+static QString writeMbrCode(const QString &diskDev)
+{
+    int fd = openDev(diskDev, O_RDWR);
+    if (fd < 0) return err("open");
+    unsigned char sec[512]{};
+    if (!preadAll(fd, sec, 512, 0)) { close(fd); return err("读 LBA0"); }
+    memcpy(sec, kMbrCode, sizeof kMbrCode);
+    if (!pwriteAll(fd, sec, 512, 0)) { close(fd); return err("写 LBA0"); }
+    ioctl(fd, BLKRRPART, 0);
+    close(fd);
+    return QStringLiteral("已写入 MBR 引导代码（%1 字节）").arg(int(sizeof kMbrCode));
+}
+
+// 把 Windows 媒体里的 boot/etfsboot.com 拼到 NTFS 分区 VBR 上：
+// 0x00-0x0A 用 etfsboot 的跳转/OEM，0x0B-0x53 保留原有的 NTFS BPB，
+// 0x54 之后整段换成 etfsboot 的装载代码（bootsect /nt60 就是这么做的）。
+static QString patchNtfsVbr(const QString &partDev, const QString &etfsboot)
+{
+    QFile f(etfsboot);
+    if (!f.open(QIODevice::ReadOnly)) return QStringLiteral("无法读取 ") + etfsboot;
+    QByteArray eb = f.read(512);
+    f.close();
+    if (eb.size() < 512) return QStringLiteral("etfsboot.com 不足 512 字节：") + etfsboot;
+    int fd = openDev(partDev, O_RDWR);
+    if (fd < 0) return err("open");
+    unsigned char sec[512]{};
+    if (!preadAll(fd, sec, 512, 0)) { close(fd); return err("读 VBR"); }
+    if (sec[3] != 'N' || sec[4] != 'T' || sec[5] != 'F' || sec[6] != 'S') {
+        close(fd);
+        return QStringLiteral("目标分区不是 NTFS（VBR OEM 不是 NTFS）：") + partDev;
+    }
+    memcpy(sec, eb.constData(), 0x0B);                       // jmp + OEM
+    memcpy(sec + 0x54, eb.constData() + 0x54, 512 - 0x54);   // 装载代码
+    if (!pwriteAll(fd, sec, 512, 0)) { close(fd); return err("写 VBR"); }
+    close(fd);
+    return QStringLiteral("已写入 NTFS 分区引导扇区（来自 ") + etfsboot + "）";
+}
+
+QString biosBootInstall(const QString &winMount, const QString &isoMount)
+{
+    QStringList steps;
+    const QString winDev = devOfMountPath(winMount);
+    if (winDev.isEmpty()) { steps << "无法确定 " + winMount + " 对应的分区设备"; return steps.join('\n'); }
+    const QString diskDev = diskOfPartition(winDev);
+    steps << "Windows 分区 " + winDev + "，整盘 " + diskDev;
+
+    // ① BIOS 版 bootmgr 必须在卷根（bootmgr 从自己所在卷的 \Boot\BCD 读配置）
+    const QString srcMgr = winMount + "/Windows/Boot/PCAT/bootmgr";
+    if (!QFile::exists(srcMgr)) {
+        steps << "缺少 " + srcMgr + "（镜像里没有 BIOS 引导文件）";
+        return steps.join('\n');
+    }
+    const QString dstMgr = winMount + "/bootmgr";
+    QFile::remove(dstMgr);
+    steps << (QFile::copy(srcMgr, dstMgr) ? "已复制 bootmgr 到卷根" : "复制 bootmgr 失败");
+
+    // ② BIOS 用的 BCD 存储：\Boot\BCD，路径指向 winload.exe，设备都落在这块 NTFS 分区
+    const QString bcdPath = winMount + "/Boot/BCD";
+    const QString tmpl = QStringLiteral("/usr/share/lbpe/BCD-template");
+    if (!QFile::exists(bcdPath)) {
+        QDir().mkpath(winMount + "/Boot");
+        if (!QFile::exists(tmpl)) { steps << "缺少 BCD 模板 " + tmpl; return steps.join('\n'); }
+        steps << (QFile::copy(tmpl, bcdPath) ? "已用内置模板生成 \\Boot\\BCD" : "复制 BCD 模板失败");
+    } else {
+        steps << "\\Boot\\BCD 已存在，按本次部署重写设备元素";
+    }
+    const char *bm = "{9dea862c-5cdd-4e70-acc1-f32b344d4795}";
+    const char *os = "{b2721d73-1db4-4c62-bf78-c548a880142d}";
+    const QString winHex = partitionDeviceHex(winDev);
+    if (winHex.isEmpty()) { steps << "无法读出 Windows 分区标识，未重写设备元素"; }
+    else {
+        steps << "BCD {bootmgr} device " + bcdSetElement(bcdPath, QString::fromUtf8(bm), "11000001", 3, winHex);
+        steps << "BCD {default} device " + bcdSetElement(bcdPath, QString::fromUtf8(os), "11000001", 3, winHex);
+        steps << "BCD {default} osdevice " + bcdSetElement(bcdPath, QString::fromUtf8(os), "21000001", 3, winHex);
+    }
+    steps << "BCD {bootmgr} path " + bcdSetElement(bcdPath, QString::fromUtf8(bm), "12000002", 1, QStringLiteral("\\bootmgr"));
+    steps << "BCD {default} path " + bcdSetElement(bcdPath, QString::fromUtf8(os), "12000002", 1,
+                                                   QStringLiteral("\\Windows\\system32\\winload.exe"));
+    steps << "BCD {default} systemroot " + bcdSetElement(bcdPath, QString::fromUtf8(os), "22000002", 1, QStringLiteral("\\Windows"));
+    steps << "BCD 默认项 " + bcdSetElement(bcdPath, QString::fromUtf8(bm), "23000003", 1, QString::fromUtf8(os));
+    steps << "BCD 显示顺序 " + bcdSetElement(bcdPath, QString::fromUtf8(bm), "24000001", 7, QString::fromUtf8(os));
+    steps << "BCD 超时 " + bcdSetElement(bcdPath, QString::fromUtf8(bm), "25000004", 3, QStringLiteral("1e000000"));
+
+    // ③ VBR 换成 bootmgr 装载器（取自源 ISO 的 boot/etfsboot.com）
+    const QString etfs = isoMount + "/boot/etfsboot.com";
+    steps << (QFile::exists(etfs) ? patchNtfsVbr(winDev, etfs)
+                                  : QStringLiteral("找不到 ") + etfs + "，未改写 VBR");
+    // ④ MBR 引导代码
+    steps << (diskDev.isEmpty() ? QStringLiteral("无法定位整盘设备，未写 MBR 代码") : writeMbrCode(diskDev));
+    sync();
+    return steps.join('\n');
 }
 
 QString windowsBootRepair(const QString &espMount, const QString &winMount)

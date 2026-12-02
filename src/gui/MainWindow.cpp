@@ -912,11 +912,15 @@ QWidget *MainWindow::buildUefiPage()
     auto *winDir = new QLineEdit(QStringLiteral("/mnt/win")); winDir->setObjectName(QStringLiteral("uefiWin"));
     auto *repair = actBtn(QStringLiteral("修复 Windows UEFI 引导文件"), QStringLiteral("向 ESP 补 bootmgfw.efi 等"));
     repair->setObjectName(QStringLiteral("uefiRepair"));
+    auto *isoDir = new QLineEdit(QStringLiteral("/mnt/ltsb")); isoDir->setObjectName(QStringLiteral("biosIso"));
+    auto *biosBtn = actBtn(QStringLiteral("写入 BIOS(MBR) 引导"), QStringLiteral("MBR 代码 + NTFS 分区引导扇区 + \\Boot\\BCD（winload.exe）"));
+    biosBtn->setObjectName(QStringLiteral("biosInstall"));
     auto *gRep = group(QStringLiteral("引导修复"));
     auto *fr = new QFormLayout;
     fr->addRow(QStringLiteral("ESP 挂载点"), espDir);
     fr->addRow(QStringLiteral("Windows 挂载点"), winDir);
-    auto *rrow = new QHBoxLayout; rrow->addStretch(); rrow->addWidget(repair);
+    fr->addRow(QStringLiteral("源 ISO 挂载点"), isoDir);
+    auto *rrow = new QHBoxLayout; rrow->addStretch(); rrow->addWidget(repair); rrow->addWidget(biosBtn);
     fr->addRow(rrow);
     gRep->layout()->addLayout(fr);
     lay->addWidget(gRep);
@@ -932,6 +936,10 @@ QWidget *MainWindow::buildUefiPage()
     connect(repair, &QPushButton::clicked, page, [=]() {
         if (!confirm(page, QStringLiteral("修复引导"), QStringLiteral("向 %1 写入 Windows 引导文件（源 %2）。继续？").arg(espDir->text(), winDir->text()))) return;
         async(log, [=]() { return bk::windowsBootRepair(espDir->text(), winDir->text()); });
+    });
+    connect(biosBtn, &QPushButton::clicked, page, [=]() {
+        if (!confirm(page, QStringLiteral("写入 BIOS 引导"), QStringLiteral("向 %1 写 MBR 引导代码、分区引导扇区与 %1/Boot/BCD（源 ISO %2）。继续？").arg(winDir->text(), isoDir->text()))) return;
+        async(log, [=]() { return bk::biosBootInstall(winDir->text(), isoDir->text()); });
     });
     connect(add, &QPushButton::clicked, page, [=]() {
         if (adesc->text().trimmed().isEmpty() || adev->text().trimmed().isEmpty()) { log->appendPlainText("描述与设备路径不能为空"); return; }

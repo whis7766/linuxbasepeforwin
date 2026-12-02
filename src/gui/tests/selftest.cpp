@@ -844,6 +844,13 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     clickBtn(w, "uefiRepair");
     check(waitLog(ulog, QStringLiteral("BCD 超时"), 300000), "GUI 修复引导 + 重写 BCD");
     fprintf(stdout, "---- 引导修复日志 ----\n%s\n", ulog->toPlainText().toUtf8().constData());
+
+    // ⑥b BIOS(MBR) 引导：MBR 代码 + NTFS VBR + \Boot\BCD(winload.exe)
+    step(QStringLiteral("步骤6b/6 写入 BIOS(MBR) 引导"));
+    setLine(w, "biosIso", QStringLiteral("/mnt/ltsb"));
+    clickBtn(w, "biosInstall");
+    check(waitLog(ulog, QStringLiteral("已写入 MBR 引导代码"), 120000), "GUI 写入 BIOS(MBR) 引导");
+
     for (const QString &p : {QStringLiteral("/mnt/esp/EFI/Microsoft/Boot/bootmgfw.efi"),
                              QStringLiteral("/mnt/esp/EFI/Microsoft/Boot/BCD"),
                              QStringLiteral("/mnt/win/Windows/System32/winload.efi"),
