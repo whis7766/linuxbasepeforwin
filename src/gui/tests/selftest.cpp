@@ -780,9 +780,16 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     banner->setStyleSheet(QStringLiteral("background:#101010;color:#7CFC00;font-size:16px;padding:2px"));
     banner->setGeometry(0, 0, 1280, 34);
     banner->show();
-    QString volInfo;
+    QString volInfo;   // 贯穿整轮的关键上游结果（格式化/挂载/卷容量），任何一帧截图都能看到
+    auto lastLine = [&](const char *n) -> QString {
+        if (auto *l = w.findChild<QPlainTextEdit *>(QLatin1String(n))) {
+            QStringList ls = l->toPlainText().split('\n', Qt::SkipEmptyParts);
+            if (!ls.isEmpty()) return ls.last().left(90);
+        }
+        return QString();
+    };
     auto step = [&](const QString &t) {
-        banner->setText(volInfo.isEmpty() ? t : t + volInfo);
+        banner->setText(volInfo.isEmpty() ? t : t + QStringLiteral("  |  ") + volInfo);
         banner->raise();
         fprintf(stdout, "[step] %s\n", t.toUtf8().constData());
         fflush(stdout);
@@ -821,6 +828,7 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     clickBtn(w, "diskFormatBtn");
     check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("完成"), 90000), "GUI 格式化 FAT32");
 
+    volInfo = QStringLiteral("FAT32: ") + lastLine("diskLog");
     step(QStringLiteral("步骤3b/6 格式化 ") + diskDev + QStringLiteral("2 为 NTFS"));
     setCombo(w, "diskFmtDev", diskDev + "2");
     setCombo(w, "diskFmtKind", QStringLiteral("ntfs"));
@@ -829,6 +837,7 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("完成"), 240000), "GUI 格式化 NTFS");
     dump("diskLog", "磁盘页日志");
 
+    volInfo = QStringLiteral("NTFS: ") + lastLine("diskLog");
     // ② 文件管理器页：挂载 Windows 分区与引导分区
     tabs->setCurrentIndex(1); QApplication::processEvents();
     step(QStringLiteral("步骤4/6 挂载 Windows 与引导分区"));
@@ -853,6 +862,7 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
         tail("fmLog", 4);
     }
 
+    volInfo += QStringLiteral("  挂载: ") + lastLine("fmLog");
     setCombo(w, "fmDevice", diskDev + "1");
     setLine(w, "fmMountPoint", QStringLiteral("/mnt/esp"));
     clickBtn(w, "fmMount");
@@ -869,6 +879,8 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
         QApplication::processEvents();
         fprintf(stdout, "[vol] /mnt/win total=%lld MiB free=%lld MiB\n",
                 (long long)(si.bytesTotal() / 1048576), (long long)(si.bytesAvailable() / 1048576));
+        volInfo += QStringLiteral("  卷 %1MiB/剩 %2MiB")
+                       .arg(si.bytesTotal() / 1048576).arg(si.bytesAvailable() / 1048576);
         fflush(stdout);
     }
     auto *wlog = w.findChild<QPlainTextEdit *>(QLatin1String("wimLog"));
