@@ -625,6 +625,25 @@ static void autoDialogs()
     t->start(30);
 }
 
+// 等日志里出现 needle；出现任一 bad 标记就立刻返回失败，避免工具缺失时干等到超时
+static bool waitLogBad(QPlainTextEdit *log, const QString &needle, const QStringList &bad, int ms)
+{
+    QEventLoop loop;
+    QTimer poll;
+    auto hit = [&]() {
+        const QString t = log->toPlainText();
+        for (const QString &b : bad) if (t.contains(b)) return true;
+        return false;
+    };
+    QObject::connect(&poll, &QTimer::timeout, &loop, [&]() {
+        if (log->toPlainText().contains(needle) || hit()) loop.quit();
+    });
+    QTimer::singleShot(ms, &loop, &QEventLoop::quit);
+    poll.start(50);
+    loop.exec();
+    return log->toPlainText().contains(needle) && !hit();
+}
+
 static bool waitLog(QPlainTextEdit *log, const QString &needle, int ms = 20000)
 {
     QEventLoop loop;
@@ -810,6 +829,8 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
         }
     };
 
+    const QStringList fmtBad = {QStringLiteral("失败"), QStringLiteral("超时"),
+                                QStringLiteral("缺少工具"), QStringLiteral("无法启动")};
     // ① 磁盘页：MBR 布局 + 两个分区格式化
     tabs->setCurrentIndex(2); QApplication::processEvents();
     step(QStringLiteral("步骤1/6 磁盘页：刷新列表"));
@@ -826,7 +847,7 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     setCombo(w, "diskFmtKind", QStringLiteral("fat32"));
     setLine(w, "diskFmtLabel", QStringLiteral("BOOT"));
     clickBtn(w, "diskFormatBtn");
-    check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("mkfs.vfat 完成"), 900000), "GUI 格式化 FAT32");
+    check(waitLogBad(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("mkfs.vfat 完成"), fmtBad, 900000), "GUI 格式化 FAT32");
 
     volInfo = QStringLiteral("FAT32: ") + lastLine("diskLog");
     step(QStringLiteral("步骤3b/6 格式化 ") + diskDev + QStringLiteral("2 为 NTFS"));
@@ -836,7 +857,7 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     clickBtn(w, "diskFormatBtn");
     // 注意：不能只等 "完成"，FAT32 那一行的 "完成" 会让匹配立刻返回，NTFS 还在写的时候就去 mount，
     // mount 会以 EINVAL 失败，后续 apply 就落到内存 rootfs 上并报 ENOSPC。
-    check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("mkntfs 完成"), 900000), "GUI 格式化 NTFS");
+    check(waitLogBad(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("mkntfs 完成"), fmtBad, 900000), "GUI 格式化 NTFS");
     dump("diskLog", "磁盘页日志");
 
     volInfo = QStringLiteral("NTFS: ") + lastLine("diskLog");

@@ -514,7 +514,7 @@ QString fsFormat(const QString &partDev, const QString &kind, const QString &lab
     QString exe;
     const QStringList cands = {"/sbin/" + prog, "/usr/sbin/" + prog, "/bin/" + prog, "/usr/bin/" + prog};
     for (const QString &c : cands) if (QFile::exists(c)) { exe = c; break; }
-    if (exe.isEmpty()) exe = prog;
+    if (exe.isEmpty()) return QStringLiteral("镜像里缺少工具 ") + prog;
     QProcess p;
     p.setProcessChannelMode(QProcess::MergedChannels);
     p.start(exe, args);
