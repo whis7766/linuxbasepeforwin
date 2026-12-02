@@ -261,7 +261,7 @@ QWidget *MainWindow::buildWimPage()
     fc->addRow(capRow);
     gCap->layout()->addLayout(fc);
 
-    auto *idx = new QSpinBox; idx->setMinimum(1); idx->setToolTip(QStringLiteral("WIM 内镜像索引，从 1 开始"));
+    auto *idx = new QSpinBox; idx->setObjectName(QStringLiteral("wimIdx")); idx->setMinimum(1); idx->setToolTip(QStringLiteral("WIM 内镜像索引，从 1 开始"));
     auto *dest = new QLineEdit(QStringLiteral("/mnt/win"));
     dest->setObjectName(QStringLiteral("wimDest"));
     dest->setPlaceholderText(QStringLiteral("还原目标目录"));
@@ -273,6 +273,12 @@ QWidget *MainWindow::buildWimPage()
     auto *r3 = new QHBoxLayout; r3->addWidget(dest, 1); r3->addWidget(destBrowse);
     fa->addRow(QStringLiteral("目标目录"), r3);
     fa->addRow(QStringLiteral("镜像索引"), idx);
+    auto *isoDev = new QLineEdit(QStringLiteral("/dev/sr1")); isoDev->setObjectName(QStringLiteral("wimIsoDev"));
+    auto *isoDir = new QLineEdit(QStringLiteral("/mnt/ltsb")); isoDir->setObjectName(QStringLiteral("wimIsoDir"));
+    auto *isoMnt = actBtn(QStringLiteral("挂载 ISO"), QStringLiteral("把源 ISO（UDF/ISO9660）挂到目录，直接用里面的 WIM/ESD"));
+    isoMnt->setObjectName(QStringLiteral("wimIsoMount"));
+    auto *isoRow = new QHBoxLayout; isoRow->addWidget(isoDev, 1); isoRow->addWidget(isoDir, 1); isoRow->addWidget(isoMnt);
+    fa->addRow(QStringLiteral("源 ISO"), isoRow);
     auto *appRow = new QHBoxLayout; appRow->addStretch(); appRow->addWidget(app);
     fa->addRow(appRow);
     gApp->layout()->addLayout(fa);
@@ -291,6 +297,16 @@ QWidget *MainWindow::buildWimPage()
     connect(wimBrowse, &QPushButton::clicked, page, [=]() {
         QString f = QFileDialog::getSaveFileName(page, QStringLiteral("保存 WIM"), wim->text(), QStringLiteral("WIM (*.wim)"));
         if (!f.isEmpty()) wim->setText(f);
+    });
+    connect(isoMnt, &QPushButton::clicked, page, [=]() {
+        QString r = bk::isoMount(isoDev->text().trimmed(), isoDir->text().trimmed());
+        post(log, r);
+        const QString esd = isoDir->text().trimmed() + "/sources/install.esd";
+        const QString wimF = isoDir->text().trimmed() + "/sources/install.wim";
+        if (r.startsWith(QStringLiteral("mounted"))) {
+            if (QFile::exists(esd)) { wim->setText(esd); post(log, QStringLiteral("WIM 源已指向 ") + esd); }
+            else if (QFile::exists(wimF)) { wim->setText(wimF); post(log, QStringLiteral("WIM 源已指向 ") + wimF); }
+        }
     });
     connect(destBrowse, &QPushButton::clicked, page, [=]() {
         QString d = QFileDialog::getExistingDirectory(page, QStringLiteral("选择还原目标"), dest->text());
@@ -563,6 +579,61 @@ QWidget *MainWindow::buildDiskPage()
         async(log, [=]() { return bk::diskPartition(d, n, s, e); }, bar, pbtn);
     });
 
+    auto *mdev = new QComboBox; mdev->setEditable(true); mdev->setObjectName(QStringLiteral("diskMbrDev"));
+    mdev->addItem(QStringLiteral("— 选择磁盘 —"));
+    for (const QString &d : bk::blockDevices()) mdev->addItem(d);
+    auto *mboot = new QSpinBox; mboot->setMinimum(16); mboot->setMaximum(2048); mboot->setValue(100);
+    mboot->setSuffix(QStringLiteral(" MiB"));
+    auto *mbtn = dangerBtn(QStringLiteral("建立 MBR 布局"), QStringLiteral("整盘改成 MBR：开头 FAT32 激活分区 + 其余 NTFS"));
+    mbtn->setObjectName(QStringLiteral("diskMbrBtn"));
+    auto *gMbr = group(QStringLiteral("MBR 布局（激活 FAT32 + NTFS，覆盖分区表）"));
+    auto *fm = new QFormLayout;
+    fm->addRow(QStringLiteral("目标磁盘"), mdev);
+    fm->addRow(QStringLiteral("引导分区大小"), mboot);
+    auto *mrow = new QHBoxLayout; mrow->addStretch(); mrow->addWidget(mbtn);
+    fm->addRow(mrow);
+    gMbr->layout()->addLayout(fm);
+    lay->addWidget(gMbr);
+
+    auto *fdev = new QComboBox; fdev->setEditable(true); fdev->setObjectName(QStringLiteral("diskFmtDev"));
+    fdev->addItem(QStringLiteral("— 选择分区 —"));
+    for (const QString &d : bk::blockDevices()) {
+        QDir pd(QStringLiteral("/sys/block/%1").arg(QFileInfo(d).fileName()));
+        for (const QString &e : pd.entryList(QDir::Dirs | QDir::NoDotAndDotDot))
+            if (e.startsWith(QFileInfo(d).fileName())) fdev->addItem(QStringLiteral("/dev/") + e);
+    }
+    auto *fkind = new QComboBox; fkind->setObjectName(QStringLiteral("diskFmtKind"));
+    fkind->addItem(QStringLiteral("fat32"), QStringLiteral("fat32"));
+    fkind->addItem(QStringLiteral("ntfs"), QStringLiteral("ntfs"));
+    auto *flabel = new QLineEdit(QStringLiteral("BOOT")); flabel->setObjectName(QStringLiteral("diskFmtLabel"));
+    auto *fbtn = dangerBtn(QStringLiteral("格式化分区"), QStringLiteral("卷标可自定义；分区内数据全部销毁"));
+    fbtn->setObjectName(QStringLiteral("diskFormatBtn"));
+    auto *gFmt = group(QStringLiteral("格式化分区"));
+    auto *ff = new QFormLayout;
+    ff->addRow(QStringLiteral("分区"), fdev);
+    ff->addRow(QStringLiteral("文件系统"), fkind);
+    ff->addRow(QStringLiteral("卷标"), flabel);
+    auto *frow2 = new QHBoxLayout; frow2->addStretch(); frow2->addWidget(fbtn);
+    ff->addRow(frow2);
+    gFmt->layout()->addLayout(ff);
+    lay->addWidget(gFmt);
+
+    connect(mbtn, &QPushButton::clicked, page, [=]() {
+        QString d = mdev->currentText();
+        if (d.startsWith(QStringLiteral("—")) || d.isEmpty()) { statusBar()->showMessage(QStringLiteral("先选择目标磁盘"), 5000); return; }
+        if (!confirm(page, QStringLiteral("建立 MBR 布局"),
+              QStringLiteral("将在 %1 写入 MBR：开头 %2MiB FAT32 激活分区 + 其余 NTFS。现有分区表与数据会被覆盖。继续？")
+                  .arg(d).arg(mboot->value()))) return;
+        async(log, [=]() { return bk::diskLayoutMbr(d, mboot->value()); }, bar, mbtn);
+    });
+    connect(fbtn, &QPushButton::clicked, page, [=]() {
+        QString d = fdev->currentText(), k = fkind->currentText(), l = flabel->text().trimmed();
+        if (d.startsWith(QStringLiteral("—")) || d.isEmpty()) { statusBar()->showMessage(QStringLiteral("先选择分区"), 5000); return; }
+        if (!confirm(page, QStringLiteral("格式化分区"),
+              QStringLiteral("将把 %1 格式化为 %2（卷标 %3），分区内数据全部丢失。继续？").arg(d, k, l))) return;
+        async(log, [=]() { return bk::fsFormat(d, k, l); }, bar, fbtn);
+    });
+
     auto *edev = new QComboBox; edev->setEditable(true); edev->setObjectName(QStringLiteral("diskEraseDev"));
     edev->addItem(QStringLiteral("— 选择擦除目标 —"));
     for (const QString &d : bk::blockDevices()) edev->addItem(d);
@@ -831,9 +902,10 @@ QWidget *MainWindow::buildUefiPage()
     gDel->layout()->addLayout(fd);
     lay->addWidget(gDel);
 
-    auto *espDir = new QLineEdit(QStringLiteral("/mnt/esp"));
-    auto *winDir = new QLineEdit(QStringLiteral("/mnt/win"));
+    auto *espDir = new QLineEdit(QStringLiteral("/mnt/esp")); espDir->setObjectName(QStringLiteral("uefiEsp"));
+    auto *winDir = new QLineEdit(QStringLiteral("/mnt/win")); winDir->setObjectName(QStringLiteral("uefiWin"));
     auto *repair = actBtn(QStringLiteral("修复 Windows UEFI 引导文件"), QStringLiteral("向 ESP 补 bootmgfw.efi 等"));
+    repair->setObjectName(QStringLiteral("uefiRepair"));
     auto *gRep = group(QStringLiteral("引导修复"));
     auto *fr = new QFormLayout;
     fr->addRow(QStringLiteral("ESP 挂载点"), espDir);

@@ -16,6 +16,8 @@ QString wimApply(const QString &wim, int index, const QString &dest, LogFn log);
 QString diskList();
 QStringList blockDevices();
 QString diskPartition(const QString &dev, int pno, quint64 startSector, quint64 endSector);
+QString diskLayoutMbr(const QString &dev, int bootMiB);
+QString fsFormat(const QString &partDev, const QString &kind, const QString &label);
 QString nvmeSanitize(const QString &dev, int action);
 QString nvmeSanitizeLog(const QString &dev);
 QString diskZero(const QString &dev);
@@ -48,6 +50,7 @@ QString windowsBootRepair(const QString &espMount, const QString &winMount);
 
 // NTFS via mount(2) + xattr syscalls
 QString fsMount(const QString &dev, const QString &dir);
+QString isoMount(const QString &dev, const QString &dir);
 QString fsUnmount(const QString &dir);
 QString fsAttrGet(const QString &path);
 QString fsAttrSet(const QString &path, quint32 value);

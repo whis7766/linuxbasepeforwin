@@ -9,6 +9,12 @@
 #include <QApplication>
 #include <QFont>
 #include <QTabWidget>
+#include <QSpinBox>
+#include <QLineEdit>
+#include <QComboBox>
+#include <QPushButton>
+#include <QPlainTextEdit>
+#include <QTableWidget>
 #include <QWidget>
 #include <QDir>
 #include <QPixmap>
@@ -693,6 +699,115 @@ static int runGuiOps(const QString &shotDir)
     return 0;
 }
 
+
+// ---- GUI 驱动部署：全部动作都通过真实的按钮/输入框完成，等价于人手动点击 ----
+static void clickBtn(QWidget &w, const char *name)
+{
+    if (auto *b = w.findChild<QPushButton *>(QLatin1String(name))) b->click();
+    QApplication::processEvents();
+}
+
+static void setLine(QWidget &w, const char *name, const QString &v)
+{
+    if (auto *l = w.findChild<QLineEdit *>(QLatin1String(name))) l->setText(v);
+    QApplication::processEvents();
+}
+
+static void setCombo(QWidget &w, const char *name, const QString &v)
+{
+    if (auto *c = w.findChild<QComboBox *>(QLatin1String(name))) {
+        const int i = c->findText(v);
+        if (i >= 0) c->setCurrentIndex(i); else c->setEditText(v);
+    }
+    QApplication::processEvents();
+}
+
+static int runDeployGui(const QString &diskDev, const QString &isoDev, const QString &shotDir)
+{
+    char a0[] = "lbpe-selftest", a1[] = "-platform", a2[] = "offscreen";
+    char *args[] = {a0, a1, a2, nullptr};
+    int argc = 3;
+    QApplication app(argc, args);
+    QFont base = app.font();
+    base.setFamilies({QStringLiteral("WenQuanYi Zen Hei"), QStringLiteral("Noto Sans CJK SC"), QStringLiteral("DejaVu Sans")});
+    base.setPointSize(14);
+    app.setFont(base);
+    MainWindow w;
+    w.resize(1280, 800);
+    w.show();
+    QApplication::processEvents();
+    autoDialogs();
+    auto *tabs = w.findChild<QTabWidget *>();
+    if (!tabs) { fprintf(stdout, "  FAIL no tabs\n"); return 1; }
+
+    // ① 磁盘页：MBR 布局 + 两个分区格式化
+    tabs->setCurrentIndex(2); QApplication::processEvents();
+    clickBtn(w, "diskRefresh");
+    setCombo(w, "diskMbrDev", diskDev);
+    clickBtn(w, "diskMbrBtn");
+    check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("已建立 MBR"), 60000), "GUI 建立 MBR 布局");
+
+    setCombo(w, "diskFmtDev", diskDev + "1");
+    setCombo(w, "diskFmtKind", QStringLiteral("fat32"));
+    setLine(w, "diskFmtLabel", QStringLiteral("BOOT"));
+    clickBtn(w, "diskFormatBtn");
+    check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("mkfs.vfat 完成"), 120000), "GUI 格式化 FAT32");
+
+    setCombo(w, "diskFmtDev", diskDev + "2");
+    setCombo(w, "diskFmtKind", QStringLiteral("ntfs"));
+    setLine(w, "diskFmtLabel", QStringLiteral("Windows"));
+    clickBtn(w, "diskFormatBtn");
+    check(waitLog(w.findChild<QPlainTextEdit *>(QLatin1String("diskLog")), QStringLiteral("mkntfs 完成"), 300000), "GUI 格式化 NTFS");
+
+    // ② 文件管理器页：挂载 Windows 分区与引导分区
+    tabs->setCurrentIndex(1); QApplication::processEvents();
+    auto *fmlog = w.findChild<QPlainTextEdit *>(QLatin1String("fmLog"));
+    setCombo(w, "fmDevice", diskDev + "2");
+    setLine(w, "fmMountPoint", QStringLiteral("/mnt/win"));
+    clickBtn(w, "fmMount");
+    check(waitLog(fmlog, QStringLiteral("mounted"), 60000), "GUI 挂载 Windows 分区");
+
+    setCombo(w, "fmDevice", diskDev + "1");
+    setLine(w, "fmMountPoint", QStringLiteral("/mnt/esp"));
+    clickBtn(w, "fmMount");
+    check(waitLog(fmlog, QStringLiteral("mounted vfat"), 60000), "GUI 挂载引导分区");
+
+    // ③ WIM 页：挂源 ISO，直接把里面的 install.esd 展开到目标分区
+    tabs->setCurrentIndex(0); QApplication::processEvents();
+    auto *wlog = w.findChild<QPlainTextEdit *>(QLatin1String("wimLog"));
+    setLine(w, "wimIsoDev", isoDev);
+    setLine(w, "wimIsoDir", QStringLiteral("/mnt/ltsb"));
+    clickBtn(w, "wimIsoMount");
+    check(waitLog(wlog, QStringLiteral("mounted"), 60000), "GUI 挂载源 ISO");
+    setLine(w, "wimDest", QStringLiteral("/mnt/win"));
+    if (auto *sp = w.findChild<QSpinBox *>(QLatin1String("wimIdx"))) sp->setValue(1);
+    const QString wimAuto = w.findChild<QLineEdit *>(QLatin1String("wimPath"))->text();
+    fprintf(stdout, "  wim source = %s\n", wimAuto.toUtf8().constData());
+    fflush(stdout);
+    clickBtn(w, "wimApply");
+    check(waitLog(wlog, QStringLiteral("OK"), 2400000), "GUI 还原 WIM 到分区");
+
+    // ④ UEFI 页：写引导文件 + 重写 BCD 设备元素
+    tabs->setCurrentIndex(4); QApplication::processEvents();
+    auto *ulog = w.findChild<QPlainTextEdit *>(QLatin1String("uefiLog"));
+    setLine(w, "uefiEsp", QStringLiteral("/mnt/esp"));
+    setLine(w, "uefiWin", QStringLiteral("/mnt/win"));
+    clickBtn(w, "uefiRepair");
+    check(waitLog(ulog, QStringLiteral("BCD 超时"), 300000), "GUI 修复引导 + 重写 BCD");
+    fprintf(stdout, "---- 引导修复日志 ----\n%s\n", ulog->toPlainText().toUtf8().constData());
+
+    // ⑤ 每页留一张实机截图
+    QDir().mkpath(shotDir);
+    for (int i = 0; i < tabs->count(); ++i) {
+        tabs->setCurrentIndex(i);
+        QApplication::processEvents();
+        QString safe = tabs->tabText(i);
+        safe.replace(QRegularExpression("[^\\p{L}\\p{N}]+"), "_");
+        w.grab().save(QString("%1/%2_%3.png").arg(shotDir).arg(i, 2, 10, QChar('0')).arg(safe));
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const QString mode = argc > 1 ? argv[1] : QString();
@@ -711,6 +826,14 @@ int main(int argc, char **argv)
         int r = runDeploy(QString::fromLocal8Bit(argv[2]), QString(argv[3]).toInt(),
                           QString::fromLocal8Bit(argv[4]), QString::fromLocal8Bit(argv[5]));
         fprintf(stdout, "== deploy: %d failure(s) ==\n", fails);
+        fflush(stdout);
+        return fails == 0 ? r : 1;
+    }
+    if (mode == "deploygui") {
+        if (argcAll < 4) { fprintf(stderr, "usage: %s deploygui <disk> <iso> [shotdir]\n", argv[0]); return 2; }
+        int r = runDeployGui(QString::fromLocal8Bit(argv[2]), QString::fromLocal8Bit(argv[3]),
+                             argcAll > 4 ? QString::fromLocal8Bit(argv[4]) : QStringLiteral("/tmp/lbpe-deploygui-shots"));
+        fprintf(stdout, "== deploygui: %d failure(s) ==\n", fails);
         fflush(stdout);
         return fails == 0 ? r : 1;
     }

@@ -24,6 +24,7 @@
 #include <QFileInfo>
 #include <QRegularExpression>
 #include <QRandomGenerator>
+#include <QProcess>
 #include <cstring>
 #include <cstdio>
 
@@ -387,8 +388,80 @@ QString diskPartition(const QString &dev, int pno, quint64 startSector, quint64 
     return QString("new GPT created + partition %1 at sectors %2-%3").arg(pno).arg(startSector).arg(endSector);
 }
 
-QString nvmeSanitize(const QString &dev, int action)
+// 整盘 MBR 布局：p1 = 起始 2048 扇区、FAT32、激活、不隐藏；p2 = 其余空间 NTFS。
+// 引导分区放最前面且打上 0x80 激活标志，是 BIOS/混合启动能找到 BCD 的前提。
+QString diskLayoutMbr(const QString &dev, int bootMiB)
 {
+    if (isPartitionDev(dev)) return err("目标是分区，请选择整块磁盘");
+    int fd = openDev(dev, O_RDWR);
+    if (fd < 0) return err("open");
+    quint64 bytes = 0;
+    if (ioctl(fd, BLKGETSIZE64, &bytes) != 0 || bytes < 128ull * 1024 * 1024) {
+        close(fd);
+        return err("BLKGETSIZE64（设备太小，至少 128MiB）");
+    }
+    const quint64 total = bytes / 512;
+    if (bootMiB < 16) bootMiB = 100;
+    const quint64 p1Start = 2048;
+    const quint64 p1Len = quint64(bootMiB) * 2048;      // MiB -> 512B 扇区
+    if (p1Start + p1Len + 2048 >= total) { close(fd); return QStringLiteral("设备空间不足以容纳引导分区"); }
+    const quint64 p2Start = p1Start + p1Len;
+    const quint64 p2Len = total - p2Start - 1;
+
+    // 清掉可能残留的 GPT 头/表，否则固件会优先按 GPT 解析这张盘
+    QByteArray zero(512 * 34, 0);
+    if (!pwriteAll(fd, zero.constData(), size_t(zero.size()), 512)) { close(fd); return err("清除残留 GPT"); }
+
+    unsigned char mbr[512]{};
+    quint32 sig = quint32(QRandomGenerator::global()->generate());
+    if (sig == 0) sig = 0x4c425050;                      // 0 是保留值
+    memcpy(mbr + 0x1B8, &sig, 4);
+
+    auto setEntry = [](unsigned char *e, bool bootable, quint8 type, quint64 start, quint64 len) {
+        e[0] = bootable ? 0x80 : 0x00;
+        e[1] = 0x00; e[2] = 0x02; e[3] = 0x00;           // CHS 起始占位
+        e[4] = type;
+        e[5] = 0xFE; e[6] = 0xFF; e[7] = 0xFF;           // CHS 结束占位（超出时表示按 LBA 为准）
+        quint32 s = quint32(start), l = quint32(len);
+        memcpy(e + 8, &s, 4);
+        memcpy(e + 12, &l, 4);
+    };
+    setEntry(mbr + 0x1BE, true, 0x0C, p1Start, p1Len);    // FAT32 LBA，激活
+    setEntry(mbr + 0x1BE + 16, false, 0x07, p2Start, p2Len);
+    mbr[510] = 0x55; mbr[511] = 0xAA;
+    if (!pwriteAll(fd, mbr, 512, 0)) { close(fd); return err("写 MBR"); }
+    ioctl(fd, BLKRRPART, 0);
+    close(fd);
+    return QString("已建立 MBR：p1 FAT32 激活 %1MiB（扇区 %2-%3），p2 NTFS 其余（扇区 %4-%5），磁盘签名 %6")
+        .arg(bootMiB).arg(p1Start).arg(p1Start + p1Len - 1).arg(p2Start).arg(p2Start + p2Len - 1)
+        .arg(sig, 8, 16, QChar('0'));
+}
+
+// 格式化分区：fat32 走 mkfs.vfat，ntfs 走 mkntfs；两者都在 PE 镜像里。
+QString fsFormat(const QString &partDev, const QString &kind, const QString &label)
+{
+    QString prog;
+    QStringList args;
+    if (kind == QStringLiteral("fat32")) {
+        prog = QStringLiteral("mkfs.vfat");
+        args << "-F" << "32" << "-n" << (label.isEmpty() ? QStringLiteral("BOOT") : label) << partDev;
+    } else if (kind == QStringLiteral("ntfs")) {
+        prog = QStringLiteral("mkntfs");
+        args << "-F" << "-f" << "-Q" << "-L" << (label.isEmpty() ? QStringLiteral("Windows") : label) << partDev;
+    } else {
+        return QStringLiteral("不支持的格式类型: ") + kind;
+    }
+    QProcess p;
+    p.setProcessChannelMode(QProcess::MergedChannels);
+    p.start(prog, args);
+    if (!p.waitForStarted(5000)) return QStringLiteral("无法启动 ") + prog;
+    if (!p.waitForFinished(600000)) { p.kill(); p.waitForFinished(3000); return prog + QStringLiteral(" 超时"); }
+    const QString out = QString::fromLocal8Bit(p.readAll()).trimmed();
+    if (p.exitCode() != 0) return QString("%1 失败(rc=%2): %3").arg(prog).arg(p.exitCode()).arg(out.right(400));
+    return QString("%1 完成: %2").arg(prog, partDev);
+}
+
+QString nvmeSanitize(const QString &dev, int action){
     if (isPartitionDev(dev)) return err("目标是分区，不能执行 NVMe sanitize");
     int fd = openDev(dev, O_RDWR);
     if (fd < 0) return err("open");
@@ -1134,6 +1207,55 @@ static bool gptGuidsOfPartition(const QString &partDev, QByteArray *partGuid, QB
     return false;
 }
 
+// MBR：分区在 BCD 里用「磁盘签名 + 分区起始字节偏移」描述，不是 GUID。
+// 磁盘签名在 MBR 偏移 0x1B8（4 字节）；分区表在 0x1BE 起 4 个 16 字节条目。
+static bool mbrInfoOfPartition(const QString &partDev, quint32 *diskSig, quint32 *startByte)
+{
+    if (partDev.isEmpty()) return false;
+    const QString name = QFileInfo(partDev).fileName();
+    QFile startFile("/sys/class/block/" + name + "/start");
+    if (!startFile.open(QIODevice::ReadOnly)) return false;
+    const quint64 startSector = startFile.readAll().trimmed().toULongLong();
+    if (startSector == 0) return false;
+    const QString real = QFileInfo("/sys/class/block/" + name).canonicalFilePath();
+    const QString diskName = QFileInfo(QFileInfo(real).path()).fileName();
+    QFile disk("/dev/" + diskName);
+    if (!disk.open(QIODevice::ReadOnly)) return false;
+    uchar sec[512];
+    if (!disk.seek(0) || disk.read(reinterpret_cast<char *>(sec), 512) != 512) return false;
+    if (sec[510] != 0x55 || sec[511] != 0xAA) return false;
+    quint32 sig = 0;
+    memcpy(&sig, sec + 0x1B8, 4);
+    bool found = false;
+    quint32 off = 0;
+    for (int i = 0; i < 4; ++i) {
+        const uchar *e = sec + 0x1BE + i * 16;
+        quint32 lba = 0;
+        memcpy(&lba, e + 8, 4);
+        if (lba && quint64(lba) == startSector) { found = true; break; }
+    }
+    if (!found) {
+        // 起始扇区对不上时，仍按 sysfs 的扇区号换算，签名是可信的
+        off = quint32(startSector * 512);
+    } else {
+        off = quint32(startSector * 512);
+    }
+    if (diskSig) *diskSig = sig;
+    if (startByte) *startByte = off;
+    return true;
+}
+
+static QString bcdPartitionDeviceHexMbr(quint32 diskSig, quint32 startByte)
+{
+    QByteArray d(0x58, '\0');
+    d[0x10] = char(0x06);          // 设备类型：分区
+    d[0x18] = char(0x48);
+    d[0x34] = char(0x01);          // 分区表类型：MBR
+    memcpy(d.data() + 0x22, &startByte, 4);   // 分区起始（字节偏移）
+    memcpy(d.data() + 0x38, &diskSig, 4);     // 磁盘签名
+    return QString::fromLatin1(d.toHex());
+}
+
 // BCD 设备元素（0x21000001/0x11000001）的二进制结构：分区设备 + GPT GUID。
 static QString bcdPartitionDeviceHex(const QByteArray &partGuid, const QByteArray &diskGuid)
 {
@@ -1145,6 +1267,16 @@ static QString bcdPartitionDeviceHex(const QByteArray &partGuid, const QByteArra
     memcpy(d.data() + 0x20, partGuid.constData(), 16);
     memcpy(d.data() + 0x38, diskGuid.constData(), 16);
     return QString::fromLatin1(d.toHex());
+}
+
+// 统一入口：GPT 用分区/磁盘 GUID，MBR 用磁盘签名 + 分区偏移。
+static QString partitionDeviceHex(const QString &partDev)
+{
+    QByteArray pg, dg;
+    if (gptGuidsOfPartition(partDev, &pg, &dg)) return bcdPartitionDeviceHex(pg, dg);
+    quint32 sig = 0, off = 0;
+    if (mbrInfoOfPartition(partDev, &sig, &off)) return bcdPartitionDeviceHexMbr(sig, off);
+    return QString();
 }
 
 QString windowsBootRepair(const QString &espMount, const QString &winMount)
@@ -1209,18 +1341,18 @@ QString windowsBootRepair(const QString &espMount, const QString &winMount)
         QByteArray espPg, espDg, winPg, winDg;
         const char *bm = "{9dea862c-5cdd-4e70-acc1-f32b344d4795}";
         const char *os = "{b2721d73-1db4-4c62-bf78-c548a880142d}";
-        if (gptGuidsOfPartition(espDev, &espPg, &espDg)) {
-            const QString hex = bcdPartitionDeviceHex(espPg, espDg);
-            steps << "BCD {bootmgr} 设备 -> " + espDev + " " + bcdSetElement(espBcd, QString::fromUtf8(bm), "11000001", 3, hex);
+        const QString espHex = partitionDeviceHex(espDev);
+        const QString winHex = partitionDeviceHex(winDev);
+        if (!espHex.isEmpty()) {
+            steps << "BCD {bootmgr} 设备 -> " + espDev + " " + bcdSetElement(espBcd, QString::fromUtf8(bm), "11000001", 3, espHex);
         } else {
-            steps << "无法读出 ESP 的 GPT 分区 GUID（" + espDev + "），未重写 {bootmgr} 设备";
+            steps << "无法读出 ESP 的分区标识（" + espDev + "），未重写 {bootmgr} 设备";
         }
-        if (gptGuidsOfPartition(winDev, &winPg, &winDg)) {
-            const QString hex = bcdPartitionDeviceHex(winPg, winDg);
-            steps << "BCD {default} device -> " + winDev + " " + bcdSetElement(espBcd, QString::fromUtf8(os), "11000001", 3, hex);
-            steps << "BCD {default} osdevice -> " + winDev + " " + bcdSetElement(espBcd, QString::fromUtf8(os), "21000001", 3, hex);
+        if (!winHex.isEmpty()) {
+            steps << "BCD {default} device -> " + winDev + " " + bcdSetElement(espBcd, QString::fromUtf8(os), "11000001", 3, winHex);
+            steps << "BCD {default} osdevice -> " + winDev + " " + bcdSetElement(espBcd, QString::fromUtf8(os), "21000001", 3, winHex);
         } else {
-            steps << "无法读出 Windows 分区的 GPT 分区 GUID（" + winDev + "），未重写 {default} 设备";
+            steps << "无法读出 Windows 分区的分区标识（" + winDev + "），未重写 {default} 设备";
         }
         steps << "BCD {bootmgr} path " + bcdSetElement(espBcd, QString::fromUtf8(bm), "12000002", 1,
                                                        QStringLiteral("\\EFI\\Microsoft\\Boot\\bootmgfw.efi"));
@@ -1263,6 +1395,23 @@ QString fsMount(const QString &dev, const QString &dir)
         return QString("mounted exfat");
     errno = first;
     return err("mount ntfs3/vfat/exfat");
+}
+
+// 挂载源 ISO：Windows 官方 ISO 多为 UDF，先 udf 再退回 iso9660。
+QString isoMount(const QString &dev, const QString &dir)
+{
+    if (dev.isEmpty() || dir.isEmpty()) return QStringLiteral("设备和挂载点不能为空");
+    if (!QFile::exists(dev)) return QStringLiteral("设备不存在: ") + dev;
+    QDir().mkpath(dir);
+    const char *types[] = {"udf", "iso9660", nullptr};
+    int firstErrno = 0;
+    for (int i = 0; types[i]; ++i) {
+        if (mount(dev.toUtf8().constData(), dir.toUtf8().constData(), types[i], MS_RDONLY, nullptr) == 0)
+            return QString("mounted %1 %2 -> %3").arg(types[i], dev, dir);
+        if (!firstErrno) firstErrno = errno;
+    }
+    errno = firstErrno;
+    return err("mount iso");
 }
 
 QString fsUnmount(const QString &dir)
