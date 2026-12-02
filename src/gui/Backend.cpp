@@ -460,6 +460,21 @@ QString diskLayoutMbr(const QString &dev, int bootMiB)
 }
 
 // 格式化分区：fat32 走 mkfs.vfat，ntfs 走 mkntfs；两者都在 PE 镜像里。
+// 抹掉分区首尾若干字节，清掉上一次的引导扇区/备份引导与卷元数据残影
+static void wipeEdges(const QString &partDev, quint64 span)
+{
+    int fd = openDev(partDev, O_RDWR);
+    if (fd < 0) return;
+    quint64 bytes = 0;
+    if (ioctl(fd, BLKGETSIZE64, &bytes) != 0 || bytes < span * 2) { close(fd); return; }
+    QByteArray zero(1 << 20, '\0');
+    for (quint64 off = 0; off < span; off += zero.size()) pwriteAll(fd, zero.constData(), size_t(zero.size()), off_t(off));
+    for (quint64 off = bytes - span; off < bytes; off += zero.size())
+        pwriteAll(fd, zero.constData(), size_t(zero.size()), off_t(off));
+    ioctl(fd, BLKFLSBUF, 0);
+    close(fd);
+}
+
 QString fsFormat(const QString &partDev, const QString &kind, const QString &label)
 {
     QString prog;
@@ -469,7 +484,10 @@ QString fsFormat(const QString &partDev, const QString &kind, const QString &lab
         args << "-F" << "32" << "-n" << (label.isEmpty() ? QStringLiteral("BOOT") : label) << partDev;
     } else if (kind == QStringLiteral("ntfs")) {
         prog = QStringLiteral("mkntfs");
-        args << "-F" << "-f" << "-Q" << "-L" << (label.isEmpty() ? QStringLiteral("Windows") : label) << partDev;
+        // 只做快速格式化会在卷上留下上一次部署的元数据/位图残影，ntfs3 挂上去后
+        // 可能按旧位图判满（apply 报 ENOSPC）。这里改成把卷头卷尾各抹 32MiB 再整卷格式化。
+        wipeEdges(partDev, 32ull * 1024 * 1024);
+        args << "-F" << "-f" << "-L" << (label.isEmpty() ? QStringLiteral("Windows") : label) << partDev;
     } else {
         return QStringLiteral("不支持的格式类型: ") + kind;
     }

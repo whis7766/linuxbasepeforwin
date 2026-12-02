@@ -860,6 +860,16 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     // ③ WIM 页：挂源 ISO，直接把里面的 install.esd 展开到目标分区
     tabs->setCurrentIndex(0); QApplication::processEvents();
     step(QStringLiteral("步骤5/6 挂载源 ISO 并还原镜像"));
+    if (true) {
+        QStorageInfo si(QStringLiteral("/mnt/win"));
+        banner->setText(QStringLiteral("步骤5/6 目标卷 %1MiB 可用 %2MiB · 挂载源 ISO 并还原镜像")
+                            .arg(si.bytesTotal() / 1048576).arg(si.bytesAvailable() / 1048576));
+        banner->raise();
+        QApplication::processEvents();
+        fprintf(stdout, "[vol] /mnt/win total=%lld MiB free=%lld MiB\n",
+                (long long)(si.bytesTotal() / 1048576), (long long)(si.bytesAvailable() / 1048576));
+        fflush(stdout);
+    }
     auto *wlog = w.findChild<QPlainTextEdit *>(QLatin1String("wimLog"));
     setLine(w, "wimIsoDev", isoDev);
     setLine(w, "wimIsoDir", QStringLiteral("/mnt/ltsb"));
