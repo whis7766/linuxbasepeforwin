@@ -871,9 +871,26 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     fprintf(stdout, "  wim source = %s\n", wimAuto.toUtf8().constData());
     fflush(stdout);
     clickBtn(w, "wimApply");
+    // 把目标卷的真实容量/剩余写进 WIM 页日志：ENOSPC 这类问题要先确认盘有多大
+    if (auto *l = w.findChild<QPlainTextEdit *>(QLatin1String("wimLog"))) {
+        QStorageInfo si(QStringLiteral("/mnt/win"));
+        l->appendPlainText(QStringLiteral("[vol] /mnt/win total=%1MiB free=%2MiB fs=%3")
+                               .arg(si.bytesTotal() / 1048576).arg(si.bytesAvailable() / 1048576)
+                               .arg(si.fileSystemType()));
+        QStorageInfo st(QStringLiteral("/tmp"));
+        l->appendPlainText(QStringLiteral("[vol] /tmp total=%1MiB free=%2MiB fs=%3")
+                               .arg(st.bytesTotal() / 1048576).arg(st.bytesAvailable() / 1048576)
+                               .arg(st.fileSystemType()));
+        QApplication::processEvents();
+    }
     step(QStringLiteral("步骤5b/6 正在把 install.esd 展开到 ") + diskDev + QStringLiteral("2 ……"));
     bool okWim = waitLog(wlog, QStringLiteral("OK"), 2400000);
     tail("wimLog");
+    if (!okWim && wlog) {
+        QStorageInfo si(QStringLiteral("/mnt/win"));
+        wlog->appendPlainText(QStringLiteral("[vol] 失败后 /mnt/win total=%1MiB free=%2MiB")
+                                  .arg(si.bytesTotal() / 1048576).arg(si.bytesAvailable() / 1048576));
+    }
     check(okWim, "GUI 还原 WIM 到分区");
 
     // ④ UEFI 页：写引导文件 + 重写 BCD 设备元素

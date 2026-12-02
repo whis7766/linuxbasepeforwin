@@ -485,7 +485,26 @@ QString fsFormat(const QString &partDev, const QString &kind, const QString &lab
     if (!p.waitForFinished(600000)) { p.kill(); p.waitForFinished(3000); return prog + QStringLiteral(" 超时"); }
     const QString out = QString::fromLocal8Bit(p.readAll()).trimmed();
     if (p.exitCode() != 0) return QString("%1 失败(rc=%2): %3").arg(prog).arg(p.exitCode()).arg(out.right(400));
-    return QString("%1 完成: %2").arg(prog, partDev);
+    // 回读格式化后的文件系统自报的大小：卷被写成多大于/小于分区，一眼就能看出来
+    quint64 fsSectors = 0;
+    if (int fd = openDev(partDev, O_RDONLY); fd >= 0) {
+        unsigned char bs[512]{};
+        if (preadAll(fd, bs, 512, 0)) {
+            if (kind == QStringLiteral("ntfs")) {
+                quint64 tot = 0; memcpy(&tot, bs + 0x28, 8);
+                fsSectors = tot;
+            } else {
+                quint32 tot32 = 0, tot16 = 0;
+                memcpy(&tot32, bs + 0x20, 4);
+                memcpy(&tot16, bs + 0x13, 2);
+                fsSectors = tot32 ? quint64(tot32) : quint64(tot16);
+            }
+        }
+        close(fd);
+    }
+    QString size = fsSectors ? QStringLiteral("，卷 %1 GiB").arg(double(fsSectors) * 512.0 / 1073741824.0, 0, 'f', 1)
+                             : QStringLiteral("，卷大小未知");
+    return QString("%1 完成: %2%3").arg(prog, partDev, size);
 }
 
 QString nvmeSanitize(const QString &dev, int action){
