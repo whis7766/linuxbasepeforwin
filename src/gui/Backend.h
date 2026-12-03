@@ -51,7 +51,7 @@ QString uefiSetDriverOrder(const QString &csv);
 QString uefiDrvList();
 QString uefiDrvOrder();
 QString windowsBootRepair(const QString &espMount, const QString &winMount);
-QString registryRebindDriveLetters(const QString &systemHive, quint32 diskSig, quint64 partOffBytes);
+QString registryRebindDriveLetters(const QString &systemHive, quint32 diskSig, quint64 partOffBytes, const QString &mode = QStringLiteral("letters"));
 QString systemHiveSummary(const QString &systemHive);
 QString registrySetSetupPaths(const QString &systemHive, const QString &systemPartition, bool inProgress);
 QString biosBootInstall(const QString &winMount, const QString &isoMount);

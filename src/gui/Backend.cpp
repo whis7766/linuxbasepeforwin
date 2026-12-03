@@ -1644,7 +1644,7 @@ static QString bcdResetOsEntry(const QString &file, const QString &osGuid, const
 // 镜像多半是从别的机器上捕获的，MountedDevices 里还留着那台机器的磁盘签名/偏移，
 // Windows 首次启动时 SetupPlatform 会判定“文件路径非法（没有保证盘符一致）”，
 // 弹 “The system registry contains invalid file paths” 并中止安装。
-QString registryRebindDriveLetters(const QString &systemHive, quint32 diskSig, quint64 partOffBytes)
+QString registryRebindDriveLetters(const QString &systemHive, quint32 diskSig, quint64 partOffBytes, const QString &mode)
 {
     if (!QFile::exists(systemHive)) return QStringLiteral("找不到 ") + systemHive;
     hive_h *h = hivex_open(systemHive.toUtf8().constData(), HIVEX_OPEN_WRITE);
@@ -1674,6 +1674,9 @@ QString registryRebindDriveLetters(const QString &systemHive, quint32 diskSig, q
                     free(name);
                     if (vn.isEmpty()) continue;
                     if (vn.compare(QStringLiteral("\\DosDevices\\C:"), Qt::CaseInsensitive) == 0) continue;
+                    // mode=letters 时只动盘符项（\DosDevices\X:），保留 \??\Volume{GUID} 卷标识，
+                    // 后者是 sysprep / mountmgr 定位引导卷的依据，清掉会让 Sysprep_Specialize_Bcd 打不开 BCD(0xC0000098)。
+                    if (mode == QStringLiteral("letters") && !vn.startsWith(QStringLiteral("\\DosDevices"), Qt::CaseInsensitive)) continue;
                     struct hive_set_value v = empty;
                     QByteArray keyName = vn.toUtf8();
                     v.key = keyName.data();
@@ -1697,8 +1700,8 @@ QString registryRebindDriveLetters(const QString &systemHive, quint32 diskSig, q
     int r = hivex_commit(h, nullptr, 0);
     hivex_close(h);
     if (r) return err("hivex_commit(SYSTEM)");
-    return QString("MountedDevices 重绑：%1 个控制集(%2)，清空 %3 项，写 C: -> 磁盘%4+偏移%5")
-        .arg(sets).arg(setNames.join('/')).arg(cleared)
+    return QString("MountedDevices 重绑(%0)：%1 个控制集(%2)，清空 %3 项，写 C: -> 磁盘%4+偏移%5")
+        .arg(mode).arg(sets).arg(setNames.join('/')).arg(cleared)
         .arg(diskSig, 8, 16, QChar('0')).arg(partOffBytes);
 }
 

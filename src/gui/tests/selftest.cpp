@@ -1021,7 +1021,9 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
         fprintf(stdout, "---- SYSTEM hive（重绑前）----\n%s\n",
                 bk::systemHiveSummary(sysHive).toUtf8().constData());
         fflush(stdout);
-        const QString rr = bk::registryRebindDriveLetters(sysHive, sig, off);
+        const QString mode = qEnvironmentVariable("LBPE_REBIND", "letters");
+        const QString rr = (mode == "off") ? QStringLiteral("MountedDevices 重绑已关闭")
+                                           : bk::registryRebindDriveLetters(sysHive, sig, off, mode);
         fprintf(stdout, "  mounteddevices: %s\n", rr.toUtf8().constData());
         // 可选开关：把 Setup 键改成本机安装态（LBPE_SETUP_FIX=1，
         // LBPE_SETUP_PART 指定系统分区设备路径，默认 HarddiskVolume2）。
