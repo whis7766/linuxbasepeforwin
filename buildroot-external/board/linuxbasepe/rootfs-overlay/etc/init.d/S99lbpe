@@ -59,6 +59,10 @@ case "$1" in
       cat /tmp/lbpe-st.log > /dev/ttyS0
       echo "=== LBPE SELFTEST done rc=$RC ===" > /dev/console
       echo "=== LBPE SELFTEST done rc=$RC ===" > /dev/ttyS0
+      # 自检日志落一份到引导分区，关机后不随 tmpfs 丢失，便于下次启动离线复核
+      mkdir -p /mnt/esp 2>/dev/null
+      mount -t vfat /dev/sda1 /mnt/esp 2>/dev/null || true
+      cp /tmp/lbpe-st.log /mnt/esp/lbpe-st.log 2>/dev/null || true
       sync
       sleep 15   # 结果停留，便于实机/VNC 截图取证
       poweroff -f

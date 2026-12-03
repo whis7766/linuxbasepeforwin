@@ -396,13 +396,6 @@ static int runBootDiag()
                              win + QStringLiteral("/Windows/System32/ntoskrnl.exe")}) {
         fprintf(stdout, "存在 %d  %s\n", int(QFile::exists(p)), p.toUtf8().constData());
     }
-    QFile logF(esp + QStringLiteral("/lbpe-deploy.log"));
-    if (logF.open(QIODevice::ReadOnly)) {
-        fprintf(stdout, "==== lbpe-deploy.log ====\n%s\n==== end log ====\n",
-                logF.readAll().constData());
-    } else {
-        fprintf(stdout, "==== 读不到 %s/lbpe-deploy.log ====\n", esp.toUtf8().constData());
-    }
     fflush(stdout);
     return 0;
 }
