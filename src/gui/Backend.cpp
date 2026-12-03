@@ -1702,6 +1702,105 @@ QString registryRebindDriveLetters(const QString &systemHive, quint32 diskSig, q
         .arg(diskSig, 8, 16, QChar('0')).arg(partOffBytes);
 }
 
+// 诊断：把离线 SYSTEM 里 Setup 键的值与各 ControlSet 的 MountedDevices 项列出来。
+// specialize 报 “registry contains invalid file paths” 时用它看到底缺哪条映射。
+QString systemHiveSummary(const QString &systemHive)
+{
+    if (!QFile::exists(systemHive)) return QStringLiteral("缺文件 ") + systemHive;
+    hive_h *h = hivex_open(systemHive.toUtf8().constData(), 0);
+    if (!h) return err("hivex_open(SYSTEM)");
+    QStringList out;
+    hive_node_h root = hivex_root(h);
+    hive_node_h setup = bcdChildCI(h, root, QStringLiteral("Setup"));
+    if (setup) {
+        out << QStringLiteral("[SYSTEM\\Setup]");
+        hive_value_h *vals = hivex_node_values(h, setup);
+        if (vals) {
+            for (int i = 0; vals[i]; i++) {
+                char *nm = hivex_value_key(h, vals[i]);
+                const QString t = bcdValueText(h, vals[i]).left(140);
+                out << QStringLiteral("  %1 = %2")
+                           .arg(nm ? QString::fromUtf8(nm) : QStringLiteral("?"), t);
+                free(nm);
+            }
+            free(vals);
+        }
+    } else {
+        out << QStringLiteral("[SYSTEM\\Setup] 不存在");
+    }
+    hive_node_h *kids = hivex_node_children(h, root);
+    if (kids) {
+        for (int i = 0; kids[i]; i++) {
+            const QString nm = nodeName(h, kids[i]);
+            if (!nm.startsWith(QStringLiteral("ControlSet"))) continue;
+            hive_node_h md = bcdChildCI(h, kids[i], QStringLiteral("MountedDevices"));
+            if (!md) { out << QStringLiteral("[%1\\MountedDevices] 不存在").arg(nm); continue; }
+            QStringList names;
+            hive_value_h *vs = hivex_node_values(h, md);
+            if (vs) {
+                for (int k = 0; vs[k]; k++) {
+                    char *n2 = hivex_value_key(h, vs[k]);
+                    names << (n2 ? QString::fromUtf8(n2) : QStringLiteral("?"));
+                    free(n2);
+                }
+                free(vs);
+            }
+            out << QStringLiteral("[%1\\MountedDevices] %2 项: %3")
+                       .arg(nm).arg(names.size())
+                       .arg(names.mid(0, 10).join(QStringLiteral(" | ")));
+            hive_node_h sel = bcdChildCI(h, kids[i], QStringLiteral("Select"));
+            if (sel) {
+                hive_value_h cv = hivex_node_get_value(h, sel, "Current");
+                if (cv) out << QStringLiteral("  Select\\Current = %1").arg(bcdValueText(h, cv));
+            }
+        }
+        free(kids);
+    }
+    hivex_close(h);
+    return out.join('\n');
+}
+
+// 把离线 SYSTEM 的 Setup 键改成“本机正在安装中”的样子。
+// 映像是从别的机器捕获的，Setup\SystemPartition 等还指向原机器；Windows 首启的
+// SetupPlatform 会校验注册表里的绝对路径是否与当前盘符/分区一致，对不上就弹
+// “The system registry contains invalid file paths ... drive-letter assignments”。
+QString registrySetSetupPaths(const QString &systemHive, const QString &systemPartition, bool inProgress)
+{
+    if (!QFile::exists(systemHive)) return QStringLiteral("缺文件 ") + systemHive;
+    hive_h *h = hivex_open(systemHive.toUtf8().constData(), HIVEX_OPEN_WRITE);
+    if (!h) return err("hivex_open(SYSTEM)");
+    hive_node_h root = hivex_root(h);
+    hive_node_h setup = bcdChildCI(h, root, QStringLiteral("Setup"));
+    if (!setup) setup = hivex_node_add_child(h, root, "Setup");
+    int done = 0;
+    auto setSz = [&](const char *key, const QString &val) {
+        QByteArray u = toUtf16(val);
+        struct hive_set_value v{};
+        v.key = const_cast<char *>(key);
+        v.t = hive_t_REG_SZ;
+        v.len = size_t(u.size());
+        v.value = const_cast<char *>(u.constData());
+        if (hivex_node_set_value(h, setup, &v, 0) == 0) ++done;
+    };
+    auto setDw = [&](const char *key, quint32 val) {
+        struct hive_set_value v{};
+        v.key = const_cast<char *>(key);
+        v.t = hive_t_REG_DWORD;
+        v.len = 4;
+        v.value = reinterpret_cast<char *>(&val);
+        if (hivex_node_set_value(h, setup, &v, 0) == 0) ++done;
+    };
+    setSz("SystemPartition", systemPartition);
+    setSz("OsLoaderPath", QStringLiteral("\\"));
+    setDw("SetupType", 2);
+    setDw("SystemSetupInProgress", inProgress ? 1u : 0u);
+    const int r = hivex_commit(h, nullptr, 0);
+    hivex_close(h);
+    if (r) return err("hivex_commit(SYSTEM)");
+    return QStringLiteral("SYSTEM\\Setup 已更新 %1 项：SystemPartition=%2 OsLoaderPath=\\ SetupType=2 SystemSetupInProgress=%3")
+        .arg(done).arg(systemPartition).arg(inProgress ? 1 : 0);
+}
+
 QString windowsBootRepair(const QString &espMount, const QString &winMount)
 {
     const QString espDir = espMount + "/EFI/Microsoft/Boot";
@@ -1821,10 +1920,15 @@ QString windowsBootRepair(const QString &espMount, const QString &winMount)
         // 免得它按 BIOS 约定去找而扑空（实测缺这份就会 specialize 失败）。
         const QString espBootBcd = espMount + "/Boot/BCD";
         QDir().mkpath(espMount + "/Boot");
+        // 必须"先删再拷"：早期是"已存在就跳过"，结果上一轮部署留下的旧 BCD
+        // （里面还带 boot.wim 安装条目）继续占着 \\Boot\\BCD，specialize 打开这份
+        // 系统存储会报 0xC0000098（缺必需 OS 条目）；而 \\EFI\\Microsoft\\Boot\\BCD
+        // 是新的 —— 同一块盘两份 BCD 内容不一致，Windows 挑哪份取决于分区类型。
+        QFile::remove(espBootBcd);
         if (QFile::copy(espBcd, espBootBcd)) {
-            steps << "已在 ESP 上补一份 \\Boot\\BCD（同一存储）";
-        } else if (QFile::exists(espBootBcd)) {
-            steps << "ESP 上已有 \\Boot\\BCD";
+            steps << "已用当前 BCD 覆盖 ESP 上的 \\Boot\\BCD（两份同一内容）";
+        } else {
+            steps << "写 ESP 上的 \\Boot\\BCD 失败";
         }
     }
 
