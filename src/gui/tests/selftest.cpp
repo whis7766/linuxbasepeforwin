@@ -1001,6 +1001,25 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
 
     // ④ UEFI 页：写引导文件 + 重写 BCD 设备元素
     tabs->setCurrentIndex(4); QApplication::processEvents();
+    // ⑤c 盘符映射重绑：捕获来的镜像里 MountedDevices 还是原机器的磁盘签名/偏移，
+    //    不重绑 Windows 会报“registry contains invalid file paths”直接中止安装。
+    {
+        const QString sysHive = QStringLiteral("/mnt/win/Windows/System32/config/SYSTEM");
+        const QString devHex = bk::partitionDeviceHexOf(diskDev + QStringLiteral("2"));
+        quint32 sig = 0; quint64 off = 0;
+        if (devHex.size() >= 0x78) {
+            bool ok1 = false, ok2 = false;
+            off = devHex.mid(0x40, 16).toULongLong(&ok1, 16);
+            sig = devHex.mid(0x70, 8).toUInt(&ok2, 16);
+            (void)ok2;
+        }
+        step(QStringLiteral("步骤5c/6 离线重绑 SYSTEM\MountedDevices 盘符"));
+        const QString rr = bk::registryRebindDriveLetters(sysHive, sig, off);
+        fprintf(stdout, "  mounteddevices: %s\n", rr.toUtf8().constData());
+        fflush(stdout);
+        check(rr.startsWith(QStringLiteral("MountedDevices")), "GUI 重绑盘符映射");
+    }
+
     step(QStringLiteral("步骤6/6 写引导文件并重写 BCD 设备元素"));
     auto *ulog = w.findChild<QPlainTextEdit *>(QLatin1String("uefiLog"));
     setLine(w, "uefiEsp", QStringLiteral("/mnt/esp"));

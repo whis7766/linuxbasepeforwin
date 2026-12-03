@@ -1640,6 +1640,68 @@ static QString bcdResetOsEntry(const QString &file, const QString &osGuid, const
     return r ? err("hivex_commit") : QStringLiteral("已重建 {default} 对象（设备/路径/描述/区域）");
 }
 
+// 把离线 SYSTEM 里的 MountedDevices 重新绑成“本机磁盘 + 本机分区”：
+// 镜像多半是从别的机器上捕获的，MountedDevices 里还留着那台机器的磁盘签名/偏移，
+// Windows 首次启动时 SetupPlatform 会判定“文件路径非法（没有保证盘符一致）”，
+// 弹 “The system registry contains invalid file paths” 并中止安装。
+QString registryRebindDriveLetters(const QString &systemHive, quint32 diskSig, quint64 partOffBytes)
+{
+    if (!QFile::exists(systemHive)) return QStringLiteral("找不到 ") + systemHive;
+    hive_h *h = hivex_open(systemHive.toUtf8().constData(), HIVEX_OPEN_WRITE);
+    if (!h) return err("hivex_open(SYSTEM)");
+    hive_node_h root = hivex_root(h);
+    hive_node_h *kids = hivex_node_children(h, root);
+    int sets = 0, cleared = 0, rebound = 0;
+    QStringList setNames;
+    if (kids) {
+        for (int i = 0; kids[i]; i++) {
+            const QString nm = nodeName(h, kids[i]);
+            if (!nm.startsWith(QStringLiteral("ControlSet"))) continue;
+            hive_node_h md = bcdChildCI(h, kids[i], QStringLiteral("MountedDevices"));
+            if (!md) continue;
+            ++sets;
+            setNames << nm;
+            hive_value_h *vals = hivex_node_values(h, md);
+            if (vals) {
+                struct hive_set_value empty{};
+                empty.key = const_cast<char *>("\DosDevices\X:");
+                empty.t = hive_t_REG_BINARY;
+                empty.len = 0;
+                empty.value = const_cast<char *>("");
+                for (int k = 0; vals[k]; k++) {
+                    char *name = hivex_value_key(h, vals[k]);
+                    QString vn = name ? QString::fromUtf8(name) : QString();
+                    free(name);
+                    if (vn.isEmpty()) continue;
+                    if (vn.compare(QStringLiteral("\\DosDevices\\C:"), Qt::CaseInsensitive) == 0) continue;
+                    struct hive_set_value v = empty;
+                    QByteArray keyName = vn.toUtf8();
+                    v.key = keyName.data();
+                    if (hivex_node_set_value(h, md, &v, 0) == 0) ++cleared;
+                }
+                free(vals);
+            }
+            QByteArray data(12, 0);
+            memcpy(data.data(), &diskSig, 4);
+            memcpy(data.data() + 4, &partOffBytes, 8);
+            struct hive_set_value cv{};
+            QByteArray cn("\\DosDevices\\C:");
+            cv.key = cn.data();
+            cv.t = hive_t_REG_BINARY;
+            cv.len = size_t(data.size());
+            cv.value = data.data();
+            if (hivex_node_set_value(h, md, &cv, 0) == 0) ++rebound;
+        }
+        free(kids);
+    }
+    int r = hivex_commit(h, nullptr, 0);
+    hivex_close(h);
+    if (r) return err("hivex_commit(SYSTEM)");
+    return QString("MountedDevices 重绑：%1 个控制集(%2)，清空 %3 项，写 C: -> 磁盘%4+偏移%5")
+        .arg(sets).arg(setNames.join('/')).arg(cleared)
+        .arg(diskSig, 8, 16, QChar('0')).arg(partOffBytes);
+}
+
 QString windowsBootRepair(const QString &espMount, const QString &winMount)
 {
     const QString espDir = espMount + "/EFI/Microsoft/Boot";

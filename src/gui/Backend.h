@@ -51,6 +51,7 @@ QString uefiSetDriverOrder(const QString &csv);
 QString uefiDrvList();
 QString uefiDrvOrder();
 QString windowsBootRepair(const QString &espMount, const QString &winMount);
+QString registryRebindDriveLetters(const QString &systemHive, quint32 diskSig, quint64 partOffBytes);
 QString biosBootInstall(const QString &winMount, const QString &isoMount);
 
 // NTFS via mount(2) + xattr syscalls
