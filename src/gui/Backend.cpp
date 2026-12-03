@@ -1669,6 +1669,17 @@ QString windowsBootRepair(const QString &espMount, const QString &winMount)
         steps << "BCD 默认项 -> {default} " + bcdSetElement(espBcd, QString::fromUtf8(bm), "23000003", 1, QString::fromUtf8(os));
         steps << "BCD 显示顺序 -> {default} " + bcdSetElement(espBcd, QString::fromUtf8(bm), "24000001", 7, QString::fromUtf8(os));
         steps << "BCD 超时 30s " + bcdSetElement(espBcd, QString::fromUtf8(bm), "25000004", 3, QStringLiteral("1e000000"));
+
+        // Windows 的 Sysprep_Specialize_Bcd 会去“打开系统存储”。MBR 盘上系统分区是那块激活
+        // 分区，除了 EFI\Microsoft\Boot\BCD，也放一份同样的存储到 \Boot\BCD，
+        // 免得它按 BIOS 约定去找而扑空（实测缺这份就会 specialize 失败）。
+        const QString espBootBcd = espMount + "/Boot/BCD";
+        QDir().mkpath(espMount + "/Boot");
+        if (QFile::copy(espBcd, espBootBcd)) {
+            steps << "已在 ESP 上补一份 \\Boot\\BCD（同一存储）";
+        } else if (QFile::exists(espBootBcd)) {
+            steps << "ESP 上已有 \\Boot\\BCD";
+        }
     }
 
     steps << "下一步：用 ESP 分区生成设备路径，路径填 \\EFI\\Microsoft\\Boot\\bootmgfw.efi，再添加为启动项并置顶";

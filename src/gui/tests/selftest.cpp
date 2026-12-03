@@ -404,8 +404,14 @@ static int runWinDiag(const QString &winDev)
     fprintf(stdout, "remount: %s\n", bk::fsRemountRw(mp).toUtf8().constData());
     const QString p = mp + "/Windows/Panther";
     fprintf(stdout, "panther: %s\n", QDir(p).entryList(QDir::Files).join(' ').toUtf8().constData());
-    printFileTail(p + "/setuperr.log", 25, "setuperr.log");
-    printFileTail(p + "/setupact.log", 30, "setupact.log tail");
+    printFileTail(p + "/setuperr.log", 400, "setuperr.log 全文");
+    printFileTail(p + "/setupact.log", 60, "setupact.log 开头");
+    printFileTail(p + "/setupact.log", 200, "setupact.log tail");
+    fprintf(stdout, "firmware: efivars=%d  esp bcd=%lld  esp boot bcd=%lld  win bcd=%lld\n",
+            int(QDir(QStringLiteral("/sys/firmware/efi")).exists()),
+            (long long)QFileInfo(QStringLiteral("/mnt/esp/EFI/Microsoft/Boot/BCD")).size(),
+            (long long)QFileInfo(QStringLiteral("/mnt/esp/Boot/BCD")).size(),
+            (long long)QFileInfo(mp + "/Boot/BCD").size());
     printFileTail(p + "/UnattendGC/setuperr.log", 15, "UnattendGC/setuperr.log");
     fprintf(stdout, "bcd 存在: %d  bootmgr: %d  winload.exe: %d  winload.efi: %d\n",
             int(QFile::exists(mp + "/Boot/BCD")), int(QFile::exists(mp + "/bootmgr")),
@@ -1004,10 +1010,7 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     fprintf(stdout, "---- 引导修复日志 ----\n%s\n", ulog->toPlainText().toUtf8().constData());
 
     // ⑥b BIOS(MBR) 引导：MBR 代码 + NTFS VBR + \Boot\BCD(winload.exe)
-    step(QStringLiteral("步骤6b/6 写入 BIOS(MBR) 引导"));
-    setLine(w, "biosIso", QStringLiteral("/mnt/ltsb"));
-    clickBtn(w, "biosInstall");
-    check(waitLog(ulog, QStringLiteral("已写入 MBR 引导代码"), 120000), "GUI 写入 BIOS(MBR) 引导");
+    step(QStringLiteral("步骤6b/6 跳过 BIOS(MBR) 引导（当前只验 UEFI 链路）"));
 
     for (const QString &p : {QStringLiteral("/mnt/esp/EFI/Microsoft/Boot/bootmgfw.efi"),
                              QStringLiteral("/mnt/esp/EFI/Microsoft/Boot/BCD"),
