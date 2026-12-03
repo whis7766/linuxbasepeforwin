@@ -1593,6 +1593,53 @@ QString biosBootInstall(const QString &winMount, const QString &isoMount)
     return steps.join('\n');
 }
 
+// 用真实 Windows 安装环境的元素集合重建 OS 入口对象（{default}）。
+// 安装介质 BCD 里的 {default} 是指向 boot.wim 的“安装引导”条目，直接改设备/路径会残留
+// 只属于 WIM 启动的引用，Windows 的 Sysprep_Specialize_Bcd 打不开系统存储（0xC0000098）。
+static QString bcdResetOsEntry(const QString &file, const QString &osGuid, const QString &devHex,
+                               const QString &osPath, const QString &systemRoot,
+                               const QString &desc, const QString &locale)
+{
+    bcdBackup(file);
+    hive_h *h = hivex_open(file.toUtf8().constData(), HIVEX_OPEN_WRITE);
+    if (!h) return err("hivex_open(write)");
+    hive_node_h objs = bcdObjects(h, true);
+    if (!objs) { hivex_close(h); return QStringLiteral("cannot open Objects"); }
+    hive_node_h old = bcdChildCI(h, objs, osGuid);
+    if (old) hivex_node_delete_child(h, old);
+    hive_node_h osn = hivex_node_add_child(h, objs, osGuid.toUtf8().constData());
+    hive_node_h dsc = hivex_node_add_child(h, osn, "Description");
+    quint32 type = 0x10200003;                       // OS loader
+    struct hive_set_value tv{};
+    tv.key = const_cast<char *>("Type");
+    tv.t = hive_t_REG_DWORD;
+    tv.len = 4;
+    tv.value = reinterpret_cast<char *>(&type);
+    hivex_node_set_value(h, dsc, &tv, 0);
+    hive_node_h els = hivex_node_add_child(h, osn, "Elements");
+
+    auto put = [&](const char *id, hive_type t, const QByteArray &val) {
+        hive_node_h n = hivex_node_add_child(h, els, id);
+        struct hive_set_value v{};
+        v.key = const_cast<char *>("Element");
+        v.t = t;
+        v.len = val.size();
+        v.value = const_cast<char *>(val.constData());
+        hivex_node_set_value(h, n, &v, 0);
+    };
+    put("11000001", hive_t_REG_BINARY, QByteArray::fromHex(devHex.toLatin1()));
+    put("21000001", hive_t_REG_BINARY, QByteArray::fromHex(devHex.toLatin1()));
+    put("12000002", hive_t_REG_SZ, toUtf16(osPath));
+    put("22000002", hive_t_REG_SZ, toUtf16(systemRoot));
+    put("12000004", hive_t_REG_SZ, toUtf16(desc));
+    put("12000005", hive_t_REG_SZ, toUtf16(locale));
+    QByteArray one(4, 0); one[0] = 1;                // 250000c2 = 1（和真实安装一致）
+    put("250000c2", hive_t_REG_BINARY, one);
+    const int r = hivex_commit(h, nullptr, 0);
+    hivex_close(h);
+    return r ? err("hivex_commit") : QStringLiteral("已重建 {default} 对象（设备/路径/描述/区域）");
+}
+
 QString windowsBootRepair(const QString &espMount, const QString &winMount)
 {
     const QString espDir = espMount + "/EFI/Microsoft/Boot";
@@ -1611,6 +1658,26 @@ QString windowsBootRepair(const QString &espMount, const QString &winMount)
         }
         if (!QDir().mkpath(espDir)) { steps << "无法创建 " + espDir; return steps.join('\n'); }
         steps << (QFile::copy(srcFw, espFw) ? "已复制 bootmgfw.efi 到 ESP" : "复制 bootmgfw.efi 失败");
+    }
+
+    // 真实 bcdboot 会把 Windows\Boot\EFI 整棵树（含 fonts / mui）搬上 ESP，
+    // Sysprep_Specialize_Bcd 会去看这套文件是否齐；缺了会判定引导分区不完整。
+    {
+        const QString srcTree = winMount + "/Windows/Boot/EFI";
+        const QString dstTree = espDir;
+        const QStringList entries = QDir(srcTree).entryList(QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot);
+        int copied = 0;
+        for (const QString &e : entries) {
+            const QString s2 = srcTree + "/" + e, d2 = dstTree + "/" + e;
+            if (QFileInfo(s2).isDir()) {
+                QDir().mkpath(d2);
+                for (const QString &f : QDir(s2).entryList(QDir::Files))
+                    if (QFile::copy(s2 + "/" + f, d2 + "/" + f)) ++copied;
+            } else if (QFile::copy(s2, d2)) {
+                ++copied;
+            }
+        }
+        steps << QStringLiteral("已同步 Windows\Boot\EFI 到 ESP（%1 个文件）").arg(copied);
     }
 
     if (!QFile::exists(espMgr)) {
@@ -1677,6 +1744,15 @@ QString windowsBootRepair(const QString &espMount, const QString &winMount)
         steps << "BCD 默认项 -> {default} " + bcdSetElement(espBcd, QString::fromUtf8(bm), "23000003", 1, QString::fromUtf8(os));
         steps << "BCD 显示顺序 -> {default} " + bcdSetElement(espBcd, QString::fromUtf8(bm), "24000001", 7, QString::fromUtf8(os));
         steps << "BCD 超时 30s " + bcdSetElement(espBcd, QString::fromUtf8(bm), "25000004", 3, QStringLiteral("1e000000"));
+
+        // 介质 BCD 的 {default} 是 boot.wim 安装条目，按真实安装的元素集合整对象重建
+        if (!winHex.isEmpty()) {
+            steps << bcdResetOsEntry(espBcd, QString::fromUtf8(os), winHex,
+                                     QStringLiteral("\\Windows\\system32\\winload.efi"),
+                                     QStringLiteral("\\Windows"), QStringLiteral("Windows"), QStringLiteral("en-us"));
+            steps << "BCD 默认项 -> {default} " + bcdSetElement(espBcd, QString::fromUtf8(bm), "23000003", 1, QString::fromUtf8(os));
+            steps << "BCD 显示顺序 -> {default} " + bcdSetElement(espBcd, QString::fromUtf8(bm), "24000001", 7, QString::fromUtf8(os));
+        }
 
         // Windows 的 Sysprep_Specialize_Bcd 会去“打开系统存储”。MBR 盘上系统分区是那块激活
         // 分区，除了 EFI\Microsoft\Boot\BCD，也放一份同样的存储到 \Boot\BCD，
