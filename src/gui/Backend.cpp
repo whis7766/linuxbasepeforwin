@@ -37,6 +37,9 @@ namespace bk {
 
 static bool mbrInfoOfPartition(const QString &partDev, quint32 *diskSig, quint32 *startByte);
 static QString partitionDeviceHex(const QString &partDev);
+static QString bcdResetOsEntry(const QString &file, const QString &osGuid, const QString &devHex,
+                               const QString &osPath, const QString &systemRoot,
+                               const QString &desc, const QString &locale);
 QString partitionDeviceHexOf(const QString &partDev);
 QString diskMbrSummary(const QString &diskDev);
 QString readSectorHex(const QString &dev, quint64 off, int len);
