@@ -371,6 +371,7 @@ static int runBootDiag()
             bk::partitionDeviceHexOf(QStringLiteral("/dev/sda2")).toUtf8().constData());
 
     for (const QString &bcdPath : {esp + QStringLiteral("/EFI/Microsoft/Boot/BCD"),
+                                   esp + QStringLiteral("/Boot/BCD"),
                                    win + QStringLiteral("/Boot/BCD")}) {
         fprintf(stdout, "-- %s 存在=%d\n", bcdPath.toUtf8().constData(), int(QFile::exists(bcdPath)));
         for (const char *g : {"{bootmgr}", "{default}"}) {
@@ -384,13 +385,23 @@ static int runBootDiag()
     }
     fprintf(stdout, "ntfs 引导扇区 0x00..0x60: %s\n",
             bk::readSectorHex(QStringLiteral("/dev/sda2"), 0, 0x60).toUtf8().constData());
-    for (const QString &p : {esp + QStringLiteral("/EFI/Microsoft/Boot/bootmgfw.efi"),
+    fprintf(stdout, "esp(fat32) 引导扇区 0x00..0x60: %s\n",
+            bk::readSectorHex(QStringLiteral("/dev/sda1"), 0, 0x60).toUtf8().constData());
+    for (const QString &p : {esp + QStringLiteral("/bootmgr"),
+                             esp + QStringLiteral("/EFI/Microsoft/Boot/bootmgfw.efi"),
                              esp + QStringLiteral("/EFI/Boot/BOOTX64.EFI"),
                              win + QStringLiteral("/bootmgr"),
                              win + QStringLiteral("/Windows/System32/winload.efi"),
                              win + QStringLiteral("/Windows/System32/winload.exe"),
                              win + QStringLiteral("/Windows/System32/ntoskrnl.exe")}) {
         fprintf(stdout, "存在 %d  %s\n", int(QFile::exists(p)), p.toUtf8().constData());
+    }
+    QFile logF(esp + QStringLiteral("/lbpe-deploy.log"));
+    if (logF.open(QIODevice::ReadOnly)) {
+        fprintf(stdout, "==== lbpe-deploy.log ====\n%s\n==== end log ====\n",
+                logF.readAll().constData());
+    } else {
+        fprintf(stdout, "==== 读不到 %s/lbpe-deploy.log ====\n", esp.toUtf8().constData());
     }
     fflush(stdout);
     return 0;
