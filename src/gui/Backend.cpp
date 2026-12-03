@@ -1538,60 +1538,77 @@ static QString patchNtfsVbr(const QString &partDev, const QString &etfsboot)
     return QStringLiteral("已写入 NTFS 分区引导扇区（来自 ") + etfsboot + "）";
 }
 
-QString biosBootInstall(const QString &winMount, const QString &isoMount)
+// Legacy BIOS(MBR) 引导安装：活动引导分区(espMount, FAT32) 根放 PCAT bootmgr，
+// \Boot\BCD 写 legacy 条目(winload.exe)，OS 设备指向 Windows 分区(winMount, NTFS)，
+// 再写 MBR 引导代码。UEFI 链路由 windowsBootRepair 另写 EFI\Microsoft\Boot\BCD，两份互不覆盖。
+QString biosBootInstall(const QString &espMount, const QString &winMount, const QString &isoMount)
 {
     QStringList steps;
     const QString winDev = devOfMountPath(winMount);
-    if (winDev.isEmpty()) { steps << "无法确定 " + winMount + " 对应的分区设备"; return steps.join('\n'); }
+    const QString espDev = devOfMountPath(espMount);
     const QString diskDev = diskOfPartition(winDev);
-    steps << "Windows 分区 " + winDev + "，整盘 " + diskDev;
+    steps << "引导分区 " + espDev + "，Windows 分区 " + winDev + "，整盘 " + diskDev;
 
-    // ① BIOS 版 bootmgr 必须在卷根（bootmgr 从自己所在卷的 \Boot\BCD 读配置）
-    const QString srcMgr = winMount + "/Windows/Boot/PCAT/bootmgr";
+    // ① PCAT bootmgr 落到活动引导分区根（bootmgr 从自身所在卷的 \Boot\BCD 读配置）
+    QString srcMgr = winMount + "/Windows/Boot/PCAT/bootmgr";
+    if (!QFile::exists(srcMgr)) srcMgr = isoMount + "/bootmgr";
+    const QString dstMgr = espMount + "/bootmgr";
     if (!QFile::exists(srcMgr)) {
-        steps << "缺少 " + srcMgr + "（镜像里没有 BIOS 引导文件）";
-        return steps.join('\n');
+        steps << "缺少 PCAT bootmgr（" + srcMgr + "）";
+    } else {
+        QFile::remove(dstMgr);
+        steps << (QFile::copy(srcMgr, dstMgr) ? "已复制 bootmgr 到引导分区根" : "复制 bootmgr 失败");
     }
-    const QString dstMgr = winMount + "/bootmgr";
-    QFile::remove(dstMgr);
-    steps << (QFile::copy(srcMgr, dstMgr) ? "已复制 bootmgr 到卷根" : "复制 bootmgr 失败");
 
-    // ② BIOS 用的 BCD 存储：\Boot\BCD，路径指向 winload.exe，设备都落在这块 NTFS 分区
-    const QString bcdPath = winMount + "/Boot/BCD";
+    // ② legacy BCD：引导分区 \Boot\BCD，OS 条目指向 NTFS 分区的 winload.exe
+    const QString bcdPath = espMount + "/Boot/BCD";
     const QString tmpl = QStringLiteral("/usr/share/lbpe/BCD-template");
+    const QString winBcd = winMount + "/Boot/BCD";
+    QDir().mkpath(espMount + "/Boot");
     if (!QFile::exists(bcdPath)) {
-        QDir().mkpath(winMount + "/Boot");
-        if (!QFile::exists(tmpl)) { steps << "缺少 BCD 模板 " + tmpl; return steps.join('\n'); }
-        steps << (QFile::copy(tmpl, bcdPath) ? "已用内置模板生成 \\Boot\\BCD" : "复制 BCD 模板失败");
+        if (QFile::exists(winBcd)) {
+            steps << (QFile::copy(winBcd, bcdPath) ? "已从 Windows 卷复制 BCD 到引导分区" : "复制 Windows 卷 BCD 失败");
+        } else if (QFile::exists(tmpl)) {
+            steps << (QFile::copy(tmpl, bcdPath) ? "已用内置模板生成 \\Boot\\BCD" : "复制 BCD 模板失败");
+        } else {
+            steps << "缺少 BCD 模板，未生成 \\Boot\\BCD";
+        }
     } else {
         steps << "\\Boot\\BCD 已存在，按本次部署重写设备元素";
     }
+
     const char *bm = "{9dea862c-5cdd-4e70-acc1-f32b344d4795}";
     const char *os = "{b2721d73-1db4-4c62-bf78-c548a880142d}";
     const QString winHex = partitionDeviceHex(winDev);
-    if (winHex.isEmpty()) { steps << "无法读出 Windows 分区标识，未重写设备元素"; }
-    else {
-        steps << "BCD {bootmgr} device " + bcdSetElement(bcdPath, QString::fromUtf8(bm), "11000001", 3, winHex);
-        steps << "BCD {default} device " + bcdSetElement(bcdPath, QString::fromUtf8(os), "11000001", 3, winHex);
-        steps << "BCD {default} osdevice " + bcdSetElement(bcdPath, QString::fromUtf8(os), "21000001", 3, winHex);
+    const QString espHex = partitionDeviceHex(espDev);
+    if (QFile::exists(bcdPath)) {
+        if (!espHex.isEmpty())
+            steps << "BCD {bootmgr} device -> " + espDev + " " + bcdSetElement(bcdPath, bm, "11000001", 3, espHex);
+        if (!winHex.isEmpty()) {
+            steps << "BCD {default} device -> " + winDev + " " + bcdSetElement(bcdPath, os, "11000001", 3, winHex);
+            steps << "BCD {default} osdevice -> " + winDev + " " + bcdSetElement(bcdPath, os, "21000001", 3, winHex);
+        }
+        steps << "BCD {bootmgr} path " + bcdSetElement(bcdPath, bm, "12000002", 1, QStringLiteral("\\bootmgr"));
+        if (!winHex.isEmpty()) {
+            steps << bcdResetOsEntry(bcdPath, os, winHex,
+                                     QStringLiteral("\\Windows\\system32\\winload.exe"),
+                                     QStringLiteral("\\Windows"), QStringLiteral("Windows"), QStringLiteral("en-us"));
+        }
+        steps << "BCD 默认项 -> {default} " + bcdSetElement(bcdPath, bm, "23000003", 1, QString::fromUtf8(os));
+        steps << "BCD 显示顺序 -> {default} " + bcdSetElement(bcdPath, bm, "24000001", 7, QString::fromUtf8(os));
+        steps << "BCD 超时 30s " + bcdSetElement(bcdPath, bm, "25000004", 3, QStringLiteral("1e000000"));
     }
-    steps << "BCD {bootmgr} path " + bcdSetElement(bcdPath, QString::fromUtf8(bm), "12000002", 1, QStringLiteral("\\bootmgr"));
-    steps << "BCD {default} path " + bcdSetElement(bcdPath, QString::fromUtf8(os), "12000002", 1,
-                                                   QStringLiteral("\\Windows\\system32\\winload.exe"));
-    steps << "BCD {default} systemroot " + bcdSetElement(bcdPath, QString::fromUtf8(os), "22000002", 1, QStringLiteral("\\Windows"));
-    steps << "BCD 默认项 " + bcdSetElement(bcdPath, QString::fromUtf8(bm), "23000003", 1, QString::fromUtf8(os));
-    steps << "BCD 显示顺序 " + bcdSetElement(bcdPath, QString::fromUtf8(bm), "24000001", 7, QString::fromUtf8(os));
-    steps << "BCD 超时 " + bcdSetElement(bcdPath, QString::fromUtf8(bm), "25000004", 3, QStringLiteral("1e000000"));
 
-    // ③ 磁盘 VBR：不能用 etfsboot.com（那是 El Torito 光盘装载器，硬盘启动会跑飞）。
-    //    真正的硬盘 VBR 需要 bootmgr 的 FAT/NTFS 装载代码，这里先不动原 VBR，避免把卷写坏。
-    Q_UNUSED(isoMount)
-    steps << QStringLiteral("VBR 保持原样（etfsboot.com 是光盘专用装载器，不能当硬盘 VBR 用）");
-    // ④ MBR 引导代码
+    // ③ MBR 引导代码（扫描活动分区 → 读其 VBR → 跳转）
     steps << (diskDev.isEmpty() ? QStringLiteral("无法定位整盘设备，未写 MBR 代码") : writeMbrCode(diskDev));
+
+    // ④ 分区 VBR 装载代码：etfsboot.com 是 El Torito 光盘装载器，直接当硬盘 VBR 会跑飞；
+    //    硬盘 nt60 VBR 模板需从 bootsect 提取，暂保持格式化生成的 VBR，留待后续补。
+    steps << QStringLiteral("VBR 装载代码：暂保持原样（待接入硬盘 nt60 引导扇区模板）");
     sync();
     return steps.join('\n');
 }
+
 
 // 用真实 Windows 安装环境的元素集合重建 OS 入口对象（{default}）。
 // 安装介质 BCD 里的 {default} 是指向 boot.wim 的“安装引导”条目，直接改设备/路径会残留
@@ -1980,19 +1997,19 @@ QString windowsBootRepair(const QString &espMount, const QString &winMount)
         }
 
         // Windows 的 Sysprep_Specialize_Bcd 会去“打开系统存储”。MBR 盘上系统分区是那块激活
-        // 分区，除了 EFI\Microsoft\Boot\BCD，也放一份同样的存储到 \Boot\BCD，
-        // 免得它按 BIOS 约定去找而扑空（实测缺这份就会 specialize 失败）。
+        // 分区，除了 EFI\Microsoft\Boot\BCD，也在 \Boot\BCD 留一份，免得它按 BIOS 约定去找而扑空。
+        // 注意：\Boot\BCD 是 Legacy 链路的系统存储（winload.exe 条目），由 biosBootInstall 写入；
+        // 这里只在它尚不存在时兜底复制一份 EFI 版，绝不覆盖 legacy 已写好的那份。
         const QString espBootBcd = espMount + "/Boot/BCD";
         QDir().mkpath(espMount + "/Boot");
-        // 必须"先删再拷"：早期是"已存在就跳过"，结果上一轮部署留下的旧 BCD
-        // （里面还带 boot.wim 安装条目）继续占着 \\Boot\\BCD，specialize 打开这份
-        // 系统存储会报 0xC0000098（缺必需 OS 条目）；而 \\EFI\\Microsoft\\Boot\\BCD
-        // 是新的 —— 同一块盘两份 BCD 内容不一致，Windows 挑哪份取决于分区类型。
-        QFile::remove(espBootBcd);
-        if (QFile::copy(espBcd, espBootBcd)) {
-            steps << "已用当前 BCD 覆盖 ESP 上的 \\Boot\\BCD（两份同一内容）";
+        if (!QFile::exists(espBootBcd)) {
+            if (QFile::copy(espBcd, espBootBcd)) {
+                steps << "已兜底复制 BCD 到 ESP 上的 \\Boot\\BCD（legacy 安装会再改写为 winload.exe 条目）";
+            } else {
+                steps << "写 ESP 上的 \\Boot\\BCD 失败";
+            }
         } else {
-            steps << "写 ESP 上的 \\Boot\\BCD 失败";
+            steps << "\\Boot\\BCD 已由 legacy 链路写入，UEFI 修复不再覆盖";
         }
     }
 

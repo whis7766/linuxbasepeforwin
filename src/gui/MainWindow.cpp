@@ -938,8 +938,8 @@ QWidget *MainWindow::buildUefiPage()
         async(log, [=]() { return bk::windowsBootRepair(espDir->text(), winDir->text()); });
     });
     connect(biosBtn, &QPushButton::clicked, page, [=]() {
-        if (!confirm(page, QStringLiteral("写入 BIOS 引导"), QStringLiteral("向 %1 写 MBR 引导代码、分区引导扇区与 %1/Boot/BCD（源 ISO %2）。继续？").arg(winDir->text(), isoDir->text()))) return;
-        async(log, [=]() { return bk::biosBootInstall(winDir->text(), isoDir->text()); });
+        if (!confirm(page, QStringLiteral("写入 BIOS 引导"), QStringLiteral("向引导分区 %1 写 MBR 引导代码、分区引导扇区与 %1/Boot/BCD（Windows 分区 %2，源 ISO %3）。继续？").arg(espDir->text(), winDir->text(), isoDir->text()))) return;
+        async(log, [=]() { return bk::biosBootInstall(espDir->text(), winDir->text(), isoDir->text()); });
     });
     connect(add, &QPushButton::clicked, page, [=]() {
         if (adesc->text().trimmed().isEmpty() || adev->text().trimmed().isEmpty()) { log->appendPlainText("描述与设备路径不能为空"); return; }

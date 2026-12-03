@@ -1063,12 +1063,19 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
     check(waitLog(ulog, QStringLiteral("BCD 超时"), 300000), "GUI 修复引导 + 重写 BCD");
     fprintf(stdout, "---- 引导修复日志 ----\n%s\n", ulog->toPlainText().toUtf8().constData());
 
-    // ⑥b BIOS(MBR) 引导：MBR 代码 + NTFS VBR + \Boot\BCD(winload.exe)
-    step(QStringLiteral("步骤6b/6 跳过 BIOS(MBR) 引导（当前只验 UEFI 链路）"));
+    // ⑥b BIOS(MBR) 引导：活动分区根 bootmgr + \Boot\BCD(winload.exe) + MBR 代码
+    step(QStringLiteral("步骤6b/6 写入 BIOS(MBR) 引导"));
+    setLine(w, "biosIso", QStringLiteral("/mnt/ltsb"));
+    clickBtn(w, "biosInstall");
+    check(waitLog(ulog, QStringLiteral("已复制 bootmgr 到引导分区根"), 300000), "GUI 写入 legacy bootmgr + BCD + MBR");
+    fprintf(stdout, "---- legacy 引导日志 ----\n%s\n", ulog->toPlainText().toUtf8().constData());
 
     for (const QString &p : {QStringLiteral("/mnt/esp/EFI/Microsoft/Boot/bootmgfw.efi"),
                              QStringLiteral("/mnt/esp/EFI/Microsoft/Boot/BCD"),
+                             QStringLiteral("/mnt/esp/bootmgr"),
+                             QStringLiteral("/mnt/esp/Boot/BCD"),
                              QStringLiteral("/mnt/win/Windows/System32/winload.efi"),
+                             QStringLiteral("/mnt/win/Windows/System32/winload.exe"),
                              QStringLiteral("/mnt/win/Windows/System32/ntoskrnl.exe")}) {
         check(QFile::exists(p), QStringLiteral("部署产物存在 ") + p);
     }
