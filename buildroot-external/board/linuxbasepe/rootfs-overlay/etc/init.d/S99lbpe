@@ -41,6 +41,9 @@ case "$1" in
         [ -z "$DISK" ] && DISK=/dev/sda
         [ -z "$ISO" ] && ISO=/dev/sr1
         [ -z "$SHOTS" ] && SHOTS=/tmp/deploygui-shots
+        # 部署参数开关：lbpe.espType=ef 让引导分区用类型 0xEF（UEFI 认的 ESP）
+        ESPT=$(sed -n 's/.*lbpe\.espType=\([^ ]*\).*/\1/p' /proc/cmdline)
+        [ -n "$ESPT" ] && export LBPE_ESP_TYPE="$ESPT"
         export QT_QPA_PLATFORM=linuxfb QT_QPA_FONTDIR=/usr/share/fonts XDG_RUNTIME_DIR=/tmp
         /usr/bin/lbpe-selftest deploygui "$DISK" "$ISO" "$SHOTS" > /tmp/lbpe-st.log 2>&1
       else

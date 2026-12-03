@@ -455,15 +455,23 @@ QString diskLayoutMbr(const QString &dev, int bootMiB)
         memcpy(e + 8, &s, 4);
         memcpy(e + 12, &l, 4);
     };
-    setEntry(mbr + 0x1BE, true, 0x0C, p1Start, p1Len);    // FAT32 LBA，激活
+    // UEFI 固件/Windows 只认类型 0xEF 的分区为 EFI 系统分区(ESP)，0x0C 会被当成普通 FAT 卷，
+    // 于是 Sysprep 打不开“系统存储”(0xC0000098)。默认按用户要求用 0x0C，可用
+    // LBPE_ESP_TYPE=ef 切到 0xEF 做对照实验。
+    quint8 p1Type = 0x0C;
+    {
+        const QByteArray t = qgetenv("LBPE_ESP_TYPE").toLower();
+        if (t == "ef" || t == "0xef") p1Type = 0xEF;
+    }
+    setEntry(mbr + 0x1BE, true, p1Type, p1Start, p1Len);
     setEntry(mbr + 0x1BE + 16, false, 0x07, p2Start, p2Len);
     mbr[510] = 0x55; mbr[511] = 0xAA;
     if (!pwriteAll(fd, mbr, 512, 0)) { close(fd); return err("写 MBR"); }
     ioctl(fd, BLKRRPART, 0);
     close(fd);
-    return QString("已建立 MBR：p1 FAT32 激活 %1MiB（扇区 %2-%3），p2 NTFS 其余（扇区 %4-%5），磁盘签名 %6")
-        .arg(bootMiB).arg(p1Start).arg(p1Start + p1Len - 1).arg(p2Start).arg(p2Start + p2Len - 1)
-        .arg(sig, 8, 16, QChar('0'));
+    return QString("已建立 MBR：p1 FAT32 激活 %1MiB 类型 0x%2（扇区 %3-%4），p2 NTFS 其余（扇区 %5-%6），磁盘签名 %7")
+        .arg(bootMiB).arg(p1Type, 2, 16, QChar('0')).arg(p1Start).arg(p1Start + p1Len - 1)
+        .arg(p2Start).arg(p2Start + p2Len - 1).arg(sig, 8, 16, QChar('0'));
 }
 
 // 格式化分区：fat32 走 mkfs.vfat，ntfs 走 mkntfs；两者都在 PE 镜像里。
