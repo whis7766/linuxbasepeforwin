@@ -1763,11 +1763,34 @@ QString systemHiveSummary(const QString &systemHive)
     return out.join('\n');
 }
 
-// 把离线 SYSTEM 的 Setup 键改成“本机正在安装中”的样子。
+// 诊断：读 SOFTWARE hive 里 CurrentVersion 的盘符相关值（ProgramFilesDir/CommonFilesDir 等）。
+// specialize 校验“注册表绝对路径合法”时，这些若还指向旧机器盘符就会报 invalid file paths。
+QString softwarePathsSummary(const QString &swHive)
+{
+    if (!QFile::exists(swHive)) return QStringLiteral("缺文件 ") + swHive;
+    hive_h *h = hivex_open(swHive.toUtf8().constData(), 0);
+    if (!h) return err("hivex_open(SOFTWARE)");
+    hive_node_h root = hivex_root(h);
+    hive_node_h ms = bcdChildCI(h, root, QStringLiteral("Microsoft"));
+    hive_node_h win = ms ? bcdChildCI(h, ms, QStringLiteral("Windows")) : 0;
+    hive_node_h cv = win ? bcdChildCI(h, win, QStringLiteral("CurrentVersion")) : 0;
+    if (!cv) { hivex_close(h); return QStringLiteral("[SOFTWARE\\Microsoft\\Windows\\CurrentVersion] 不存在"); }
+    QStringList out;
+    const char *keys[] = {"ProgramFilesDir", "ProgramFilesDir (x86)", "CommonFilesDir",
+                          "CommonFilesDir (x86)", "ProgramW6432Dir", "SystemRoot", "DevicePath"};
+    for (const char *k : keys) {
+        hive_value_h v = hivex_node_get_value(h, cv, k);
+        out << QStringLiteral("  %1 = %2")
+                   .arg(QString::fromUtf8(k), v ? bcdValueText(h, v).left(120) : QStringLiteral("(缺)"));
+    }
+    hivex_close(h);
+    return out.join('\n');
+}
 // 映像是从别的机器捕获的，Setup\SystemPartition 等还指向原机器；Windows 首启的
-// SetupPlatform 会校验注册表里的绝对路径是否与当前盘符/分区一致，对不上就弹
-// “The system registry contains invalid file paths ... drive-letter assignments”。
-QString registrySetSetupPaths(const QString &systemHive, const QString &systemPartition, bool inProgress)
+// 把离线 SYSTEM 的 Setup\SystemPartition 改成本机引导分区路径。
+// 注意：SystemPartition 指“引导分区”（放 boot 文件的那块 ESP/System Reserved），
+// 不是 Windows 安装分区；编号以本机 mountmgr 枚举为准。
+QString registrySetSetupPaths(const QString &systemHive, const QString &systemPartition)
 {
     if (!QFile::exists(systemHive)) return QStringLiteral("缺文件 ") + systemHive;
     hive_h *h = hivex_open(systemHive.toUtf8().constData(), HIVEX_OPEN_WRITE);
@@ -1785,23 +1808,12 @@ QString registrySetSetupPaths(const QString &systemHive, const QString &systemPa
         v.value = const_cast<char *>(u.constData());
         if (hivex_node_set_value(h, setup, &v, 0) == 0) ++done;
     };
-    auto setDw = [&](const char *key, quint32 val) {
-        struct hive_set_value v{};
-        v.key = const_cast<char *>(key);
-        v.t = hive_t_REG_DWORD;
-        v.len = 4;
-        v.value = reinterpret_cast<char *>(&val);
-        if (hivex_node_set_value(h, setup, &v, 0) == 0) ++done;
-    };
     setSz("SystemPartition", systemPartition);
-    setSz("OsLoaderPath", QStringLiteral("\\"));
-    setDw("SetupType", 2);
-    setDw("SystemSetupInProgress", inProgress ? 1u : 0u);
     const int r = hivex_commit(h, nullptr, 0);
     hivex_close(h);
     if (r) return err("hivex_commit(SYSTEM)");
-    return QStringLiteral("SYSTEM\\Setup 已更新 %1 项：SystemPartition=%2 OsLoaderPath=\\ SetupType=2 SystemSetupInProgress=%3")
-        .arg(done).arg(systemPartition).arg(inProgress ? 1 : 0);
+    return QStringLiteral("SYSTEM\\Setup\\SystemPartition 已更新 %1 项 -> %2")
+        .arg(done).arg(systemPartition);
 }
 
 QString windowsBootRepair(const QString &espMount, const QString &winMount)

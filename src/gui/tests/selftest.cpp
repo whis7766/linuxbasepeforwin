@@ -409,6 +409,8 @@ static int runWinDiag(const QString &winDev)
     printFileTail(p + "/setupact.log", 200, "setupact.log tail");
     fprintf(stdout, "---- SYSTEM hive ----\n%s\n",
             bk::systemHiveSummary(mp + "/Windows/System32/config/SYSTEM").toUtf8().constData());
+    fprintf(stdout, "---- SOFTWARE hive ----\n%s\n",
+            bk::softwarePathsSummary(mp + "/Windows/System32/config/SOFTWARE").toUtf8().constData());
     fprintf(stdout, "firmware: efivars=%d  esp bcd=%lld  esp boot bcd=%lld  win bcd=%lld\n",
             int(QDir(QStringLiteral("/sys/firmware/efi")).exists()),
             (long long)QFileInfo(QStringLiteral("/mnt/esp/EFI/Microsoft/Boot/BCD")).size(),
@@ -1016,23 +1018,26 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
             (void)ok2;
         }
         step(QStringLiteral("步骤5c/6 离线重绑 SYSTEM\MountedDevices 盘符"));
-        // 先留证据：镜像自带 SYSTEM\Setup 里到底写了什么路径（specialize 的
-        // “registry contains invalid file paths” 就是在校验这些值）。
+        // 先留证据：镜像自带 SYSTEM\Setup / SOFTWARE\CurrentVersion 里到底写了什么路径
+        // （specialize 的 “registry contains invalid file paths” 就是在校验这些值）。
         fprintf(stdout, "---- SYSTEM hive（重绑前）----\n%s\n",
                 bk::systemHiveSummary(sysHive).toUtf8().constData());
+        fprintf(stdout, "---- SOFTWARE hive（CurrentVersion）----\n%s\n",
+                bk::softwarePathsSummary(QStringLiteral("/mnt/win/Windows/System32/config/SOFTWARE"))
+                    .toUtf8().constData());
         fflush(stdout);
         const QString mode = qEnvironmentVariable("LBPE_REBIND", "letters");
         const QString rr = (mode == "off") ? QStringLiteral("MountedDevices 重绑已关闭")
                                            : bk::registryRebindDriveLetters(sysHive, sig, off, mode);
         fprintf(stdout, "  mounteddevices: %s\n", rr.toUtf8().constData());
-        // 可选开关：把 Setup 键改成本机安装态（LBPE_SETUP_FIX=1，
-        // LBPE_SETUP_PART 指定系统分区设备路径，默认 HarddiskVolume2）。
+        // 可选开关：把 Setup\SystemPartition 改成本机引导分区路径（LBPE_SETUP_FIX=1，
+        // LBPE_SETUP_PART 指定设备路径，默认 HarddiskVolume1）。
         if (qgetenv("LBPE_SETUP_FIX") == QByteArray("1")) {
             QByteArray partEnv = qgetenv("LBPE_SETUP_PART");
-            if (partEnv.isEmpty()) partEnv = QByteArray("\\Device\\HarddiskVolume2");
-            const QString sf = bk::registrySetSetupPaths(sysHive, QString::fromLocal8Bit(partEnv), true);
+            if (partEnv.isEmpty()) partEnv = QByteArray("\\Device\\HarddiskVolume1");
+            const QString sf = bk::registrySetSetupPaths(sysHive, QString::fromLocal8Bit(partEnv));
             fprintf(stdout, "  setupfix: %s\n", sf.toUtf8().constData());
-            check(sf.startsWith(QStringLiteral("SYSTEM\\Setup")), "改写 SYSTEM\\Setup 为本机安装态");
+            check(sf.startsWith(QStringLiteral("SYSTEM\\Setup")), "改写 SYSTEM\\Setup\\SystemPartition");
         }
         fprintf(stdout, "---- SYSTEM hive（重绑后）----\n%s\n",
                 bk::systemHiveSummary(sysHive).toUtf8().constData());
