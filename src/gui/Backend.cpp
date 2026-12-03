@@ -1816,6 +1816,55 @@ QString registrySetSetupPaths(const QString &systemHive, const QString &systemPa
         .arg(done).arg(systemPartition);
 }
 
+// 离线改写 SOFTWARE\Microsoft\Windows\CurrentVersion 下各路径值的盘符：
+// 捕获镜像里这些还指向封装机盘符（实测为 X:\），本机 Windows 分区是 C:，
+// specialize 校验注册表绝对路径合法时，旧盘符会报 "registry contains invalid file paths"。
+QString registryRewriteSoftwareDrive(const QString &swHive, const QString &newLetter)
+{
+    if (!QFile::exists(swHive)) return QStringLiteral("缺文件 ") + swHive;
+    hive_h *h = hivex_open(swHive.toUtf8().constData(), HIVEX_OPEN_WRITE);
+    if (!h) return err("hivex_open(SOFTWARE)");
+    hive_node_h root = hivex_root(h);
+    hive_node_h ms = bcdChildCI(h, root, QStringLiteral("Microsoft"));
+    hive_node_h win = ms ? bcdChildCI(h, ms, QStringLiteral("Windows")) : 0;
+    hive_node_h cv = win ? bcdChildCI(h, win, QStringLiteral("CurrentVersion")) : 0;
+    if (!cv) { hivex_close(h); return QStringLiteral("[SOFTWARE\\Microsoft\\Windows\\CurrentVersion] 不存在"); }
+    const char *keys[] = {"ProgramFilesDir", "ProgramFilesDir (x86)", "CommonFilesDir",
+                          "CommonFilesDir (x86)", "ProgramW6432Dir", "SystemRoot"};
+    QStringList out;
+    int done = 0;
+    QRegularExpression reDrive("^([A-Za-z]):(.*)$");
+    for (const char *k : keys) {
+        hive_value_h v = hivex_node_get_value(h, cv, k);
+        if (!v) { out << QStringLiteral("  %1 = (缺)").arg(QString::fromUtf8(k)); continue; }
+        hive_type t; size_t len = 0;
+        if (hivex_value_type(h, v, &t, &len) < 0) continue;
+        const QString old = bcdValueText(h, v);
+        auto m = reDrive.match(old);
+        if (!m.hasMatch()) { out << QStringLiteral("  %1 = %2 (无盘符前缀, 保留)").arg(QString::fromUtf8(k), old); continue; }
+        const QString nv = newLetter + ":" + m.captured(2);
+        if (old.compare(nv, Qt::CaseInsensitive) == 0) {
+            out << QStringLiteral("  %1 = %2 (已是目标盘符)").arg(QString::fromUtf8(k), old); continue;
+        }
+        QByteArray u = toUtf16(nv);
+        struct hive_set_value sv{};
+        sv.key = const_cast<char *>(k);
+        sv.t = (t == hive_t_REG_EXPAND_SZ) ? hive_t_REG_EXPAND_SZ : hive_t_REG_SZ;
+        sv.len = size_t(u.size());
+        sv.value = const_cast<char *>(u.constData());
+        if (hivex_node_set_value(h, cv, &sv, 0) == 0) {
+            ++done;
+            out << QStringLiteral("  %1: %2 -> %3").arg(QString::fromUtf8(k), old, nv);
+        } else {
+            out << QStringLiteral("  %1: 写回失败 (旧 %2)").arg(QString::fromUtf8(k), old);
+        }
+    }
+    const int r = hivex_commit(h, nullptr, 0);
+    hivex_close(h);
+    if (r) return err("hivex_commit(SOFTWARE)");
+    return QStringLiteral("SOFTWARE 盘符改写 %1 项 -> %2:\n%3").arg(done).arg(newLetter + ":").arg(out.join('\n'));
+}
+
 QString windowsBootRepair(const QString &espMount, const QString &winMount)
 {
     const QString espDir = espMount + "/EFI/Microsoft/Boot";

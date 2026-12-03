@@ -55,6 +55,7 @@ QString registryRebindDriveLetters(const QString &systemHive, quint32 diskSig, q
 QString systemHiveSummary(const QString &systemHive);
 QString softwarePathsSummary(const QString &swHive);
 QString registrySetSetupPaths(const QString &systemHive, const QString &systemPartition);
+QString registryRewriteSoftwareDrive(const QString &swHive, const QString &newLetter);
 QString biosBootInstall(const QString &winMount, const QString &isoMount);
 
 // NTFS via mount(2) + xattr syscalls

@@ -1030,6 +1030,16 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
         const QString rr = (mode == "off") ? QStringLiteral("MountedDevices 重绑已关闭")
                                            : bk::registryRebindDriveLetters(sysHive, sig, off, mode);
         fprintf(stdout, "  mounteddevices: %s\n", rr.toUtf8().constData());
+        // ⑤c2 离线改写 SOFTWARE\CurrentVersion 各路径盘符（封装机 X: -> 本机 C:），
+        // 否则 specialize 校验注册表绝对路径时会报 "registry contains invalid file paths"。
+        {
+            const QString swHive = QStringLiteral("/mnt/win/Windows/System32/config/SOFTWARE");
+            QByteArray swDrv = qgetenv("LBPE_SW_DRIVE");
+            if (swDrv.isEmpty()) swDrv = "C";
+            const QString swr = bk::registryRewriteSoftwareDrive(swHive, QString::fromLocal8Bit(swDrv));
+            fprintf(stdout, "  swdrive:\n%s\n", swr.toUtf8().constData());
+            fflush(stdout);
+        }
         // 可选开关：把 Setup\SystemPartition 改成本机引导分区路径（LBPE_SETUP_FIX=1，
         // LBPE_SETUP_PART 指定设备路径，默认 HarddiskVolume1）。
         if (qgetenv("LBPE_SETUP_FIX") == QByteArray("1")) {
