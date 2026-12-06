@@ -279,7 +279,11 @@ QWidget *MainWindow::buildWimPage()
     isoMnt->setObjectName(QStringLiteral("wimIsoMount"));
     auto *isoRow = new QHBoxLayout; isoRow->addWidget(isoDev, 1); isoRow->addWidget(isoDir, 1); isoRow->addWidget(isoMnt);
     fa->addRow(QStringLiteral("源 ISO"), isoRow);
-    auto *appRow = new QHBoxLayout; appRow->addStretch(); appRow->addWidget(app);
+    auto *skipBtn = actBtn(QStringLiteral("标记安装完成"),
+                           QStringLiteral("把已展开镜像的 SYSTEM\\Setup 改成安装完成，跳过 specialize\n"
+                                          "（封装版 ESD/WIM 在新硬件上常死在 Sysprep_Specialize_Bcd 0xC000000F）"));
+    skipBtn->setObjectName(QStringLiteral("wimSkipSetup"));
+    auto *appRow = new QHBoxLayout; appRow->addStretch(); appRow->addWidget(skipBtn); appRow->addWidget(app);
     fa->addRow(appRow);
     gApp->layout()->addLayout(fa);
 
@@ -323,6 +327,16 @@ QWidget *MainWindow::buildWimPage()
             QTextStream ts(&f); ts << "[ExclusionList]\n" << ex->toPlainText() << "\n[ExclusionException]\n"; f.close();
         }
         async(log, [=]() { return bk::wimCapture(s, w, cfg, [log](const QString &m) { post(log, m); }); }, bar, cap);
+    });
+    connect(skipBtn, &QPushButton::clicked, page, [=]() {
+        const QString d = dest->text().trimmed();
+        const QString hive = d + QStringLiteral("/Windows/System32/config/SYSTEM");
+        if (!QFile::exists(hive)) { post(log, QStringLiteral("找不到离线 SYSTEM: ") + hive + QStringLiteral("（先把镜像还原到目标目录）")); return; }
+        if (!confirm(page, QStringLiteral("标记安装完成"),
+                     QStringLiteral("将把 %1 的 Setup 键改成 SetupType=0/SystemSetupInProgress=0，\n"
+                                    "Windows 首次启动不再跑 specialize，直接进 OOBE。继续？").arg(hive))) return;
+        const QString r = bk::registrySkipSetup(hive, true);
+        post(log, r);
     });
     connect(app, &QPushButton::clicked, page, [=]() {
         QString w = wim->text().trimmed(), d = dest->text().trimmed(); int i = idx->value();

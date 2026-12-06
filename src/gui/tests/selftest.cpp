@@ -1057,6 +1057,19 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
                 bk::systemHiveSummary(sysHive).toUtf8().constData());
         fflush(stdout);
         check(rr.startsWith(QStringLiteral("MountedDevices")), "GUI 重绑盘符映射");
+
+        // ⑥d 跳过首装阶段：封装版 ESD 在新硬件上跑 specialize 会死在上面的
+        //    Sysprep_Specialize_Bcd（0xC000000F），PE 工具的标准做法是把它标记为已完成。
+        //    LBPE_SKIP_SETUP=0 可以关掉，用来观察原始 specialize 行为。
+        if (qEnvironmentVariable("LBPE_SKIP_SETUP", "1") != "0") {
+            step(QStringLiteral("步骤5d/6 标记安装完成（跳过 specialize）"));
+            const QString sk = bk::registrySkipSetup(sysHive, true);
+            fprintf(stdout, "  skipsetup: %s\n", sk.toUtf8().constData());
+            fflush(stdout);
+            check(sk.startsWith(QStringLiteral("SYSTEM")), "SYSTEM\\Setup 标记安装完成");
+            fprintf(stdout, "---- SYSTEM hive（跳过首装后）----\n%s\n",
+                    bk::systemHiveSummary(sysHive).toUtf8().constData());
+        }
     }
 
     step(QStringLiteral("步骤6/6 写引导文件并重写 BCD 设备元素"));

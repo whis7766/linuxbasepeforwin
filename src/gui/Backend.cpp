@@ -1805,6 +1805,50 @@ static QString bcdResetOsEntry(const QString &file, const QString &osGuid, const
     return QStringLiteral("已重建 {default} 对象（设备/路径/描述/区域）");
 }
 
+// 把离线 SYSTEM 的 Setup 键改成“安装已完成”，让 Windows 直接进 OOBE/桌面。
+// 为什么需要：市面上的精简版/封装版 install.esd/wim 多数是「装机后封装」的镜像，
+// 它们的 SYSTEM\Setup 还带着 SysprepStatus/specialize 状态；这种镜像在新硬件上跑
+// specialize 往往死在 Sysprep_Specialize_Bcd（打开系统存储 0xC000000F）之类的动作上，
+// 表现为 “Windows Setup could not configure Windows to run on this computer's hardware”
+// 或 “Windows could not complete the installation”。PE 工具的标准做法就是把这段跳过。
+// 保留 OOBEInProgress=1，让 Windows 起来后自己走 OOBE（地区/账户），而不是黑屏等登录。
+QString registrySkipSetup(const QString &systemHive, bool keepOobe)
+{
+    if (!QFile::exists(systemHive)) return QStringLiteral("找不到 ") + systemHive;
+    hive_h *h = hivex_open(systemHive.toUtf8().constData(), HIVEX_OPEN_WRITE);
+    if (!h) return err("hivex_open(SYSTEM)");
+    hive_node_h setup = bcdChildCI(h, hivex_root(h), QStringLiteral("Setup"));
+    if (!setup) { hivex_close(h); return QStringLiteral("SYSTEM 里没有 Setup 键"); }
+
+    auto setDword = [&](const char *name, quint32 v) {
+        struct hive_set_value sv{};
+        QByteArray nm(name);
+        quint32 val = v;
+        sv.key = nm.data();
+        sv.t = hive_t_REG_DWORD;
+        sv.len = 4;
+        sv.value = reinterpret_cast<char *>(&val);
+        hivex_node_set_value(h, setup, &sv, 0);
+    };
+    auto delValue = [&](const char *name) {
+        hive_value_h v = hivex_node_get_value(h, setup, name);
+        if (v) hivex_node_delete_value(h, setup, name);
+    };
+
+    setDword("SetupType", 0);                 // 0 = 安装已完成，不再跑 SetupPlatform
+    setDword("SystemSetupInProgress", 0);
+    setDword("SetupPhase", 0);
+    setDword("RestartSetup", 0);
+    setDword("OOBEInProgress", keepOobe ? 1 : 0);
+    setDword("CmdLine", 0);                   // 下面直接删掉，避免残留 windeploy/setup.exe
+    delValue("CmdLine");
+    const int r = hivex_commit(h, nullptr, 0);
+    hivex_close(h);
+    int fix = 0;
+    if (r == 0) { bcdFixHiveHeader(systemHive); ++fix; }
+    return r ? err("hivex_commit(SYSTEM)") : QStringLiteral("SYSTEM\\Setup 已标记安装完成（SetupType=0/SystemSetupInProgress=0/OOBEInProgress=%1，hive 头校验和已重算）").arg(keepOobe ? 1 : 0);
+}
+
 // 把离线 SYSTEM 里的 MountedDevices 重新绑成“本机磁盘 + 本机分区”：
 // 镜像多半是从别的机器上捕获的，MountedDevices 里还留着那台机器的磁盘签名/偏移，
 // Windows 首次启动时 SetupPlatform 会判定“文件路径非法（没有保证盘符一致）”，
