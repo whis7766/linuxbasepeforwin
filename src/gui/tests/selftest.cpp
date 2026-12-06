@@ -1069,7 +1069,7 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
             fflush(stdout);
         }
 
-        const QString skipSetup = qEnvironmentVariable("LBPE_SKIP_SETUP", "1");
+        const QString skipSetup = qEnvironmentVariable("LBPE_SKIP_SETUP", "0");
         const QString provision = qEnvironmentVariable("LBPE_PROVISION", "0");  // Setup\CmdLine 方式真机会让 winlogon 崩，默认关
         if (provision == QStringLiteral("1")) {
             step(QStringLiteral("步骤5c3/6 预置首次启动账户"));
@@ -1098,11 +1098,15 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
             check(sk.startsWith(QStringLiteral("SYSTEM")), "SYSTEM\\Setup 标记安装完成");
             fprintf(stdout, "---- SYSTEM hive（跳过首装后）----\n%s\n",
                     bk::systemHiveSummary(sysHive).toUtf8().constData());
-            step(QStringLiteral("步骤5d2/6 启用内置 Administrator"));
-            const QString ap = bk::samEnableBuiltinAdmin(QStringLiteral("/mnt/win"), qEnvironmentVariable("LBPE_ADMIN_PASS", ""));
-            fprintf(stdout, "  samadmin: %s\n", ap.toUtf8().constData());
-            fflush(stdout);
-            check(ap.startsWith(QStringLiteral("已启用")), "启用内置 Administrator");
+            // 注意：本测试镜像的 SAM 是 8KB 桩模板（没有 Domains 子树），账户要等 Setup/OOBE 才建，
+            // 所以只有 LBPE_ADMIN=1 时才去改 SAM（真机验证用），默认不碰。
+            if (qEnvironmentVariable("LBPE_ADMIN", "0") == QStringLiteral("1")) {
+                step(QStringLiteral("步骤5d2/6 启用内置 Administrator"));
+                const QString ap = bk::samEnableBuiltinAdmin(QStringLiteral("/mnt/win"), qEnvironmentVariable("LBPE_ADMIN_PASS", ""));
+                fprintf(stdout, "  samadmin: %s\n", ap.toUtf8().constData());
+                fflush(stdout);
+                check(ap.startsWith(QStringLiteral("已启用")), "启用内置 Administrator");
+            }
         }
     }
 
