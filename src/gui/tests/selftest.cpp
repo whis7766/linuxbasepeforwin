@@ -1058,10 +1058,25 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
         fflush(stdout);
         check(rr.startsWith(QStringLiteral("MountedDevices")), "GUI 重绑盘符映射");
 
-        // ⑥d 跳过首装阶段：封装版 ESD 在新硬件上跑 specialize 会死在上面的
-        //    Sysprep_Specialize_Bcd（0xC000000F），PE 工具的标准做法是把它标记为已完成。
-        //    LBPE_SKIP_SETUP=0 可以关掉，用来观察原始 specialize 行为。
-        if (qEnvironmentVariable("LBPE_SKIP_SETUP", "1") != "0") {
+        // ⑥c 摘掉 specialize 里的 BCD 动作：这一步在 PE 部署出来的盘上恒 0xC000000F，
+        //    引导文件本工具已写好，摘掉它 specialize 才能走完并进 OOBE 建账户。
+        {
+            step(QStringLiteral("步骤5c2/6 摘掉 specialize 的 BCD 动作"));
+            const QString sx = bk::patchSpecializeXml(QStringLiteral("/mnt/win"));
+            fprintf(stdout, "  specialize.xml: %s\n", sx.toUtf8().constData());
+            fflush(stdout);
+            QFile xf(QStringLiteral("/mnt/win/Windows/System32/Sysprep/ActionFiles/Specialize.xml"));
+            if (xf.open(QIODevice::ReadOnly)) {
+                const QByteArray r = xf.readAll(); xf.close();
+                const bool ok = !r.contains("Sysprep_Specialize_Bcd");
+                check(ok, "Specialize.xml 已不含 Sysprep_Specialize_Bcd");
+                fprintf(stdout, "  specialize.xml size=%d bcd_removed=%d\n", int(r.size()), int(ok));
+            }
+        }
+
+        // ⑥d 跳过首装阶段（兜底开关，默认关）：封装版 ESD 若连 specialize 都跑不完，
+        //    置 LBPE_SKIP_SETUP=1 直接标记安装完成，代价是镜像里没有可用账户。
+        if (qEnvironmentVariable("LBPE_SKIP_SETUP", "0") == "1") {
             step(QStringLiteral("步骤5d/6 标记安装完成（跳过 specialize）"));
             const QString sk = bk::registrySkipSetup(sysHive, true);
             fprintf(stdout, "  skipsetup: %s\n", sk.toUtf8().constData());

@@ -1805,6 +1805,70 @@ static QString bcdResetOsEntry(const QString &file, const QString &osGuid, const
     return QStringLiteral("已重建 {default} 对象（设备/路径/描述/区域）");
 }
 
+// 摘掉 Sysprep specialize 里的 BCD 动作。
+// 事实：Windows\System32\Sysprep\ActionFiles\Specialize.xml 里有
+//   <sysprepOrder order="0x1200"><sysprepModule methodName="Sysprep_Specialize_Bcd"
+//     moduleName="$(runtime.system32)\bcd.dll">...</sysprepModule></sysprepOrder>
+// 这个动作会 BcdOpenSystemStore 打开“系统存储”；对 PE 部署出来的盘，它在这个阶段
+// 恒返回 0xC000000F（The boot configuration data store could not be opened），
+// 而 bcdedit /store <盘>:\Boot\BCD 读同一个文件是好的 —— 说明问题是“系统存储”这条
+// 路径解析，不是 hive 字节。它失败会让整个 specialize 失败，Windows 就此卡在
+// “could not configure Windows / could not complete the installation”。
+// 引导文件已经由本工具写好了，这一步对成品没有任何必要，所以直接从动作表里摘掉，
+// 让 specialize 正常走完，进而进 OOBE 建账户。
+QString patchSpecializeXml(const QString &winMount)
+{
+    const QString f = winMount + QStringLiteral("/Windows/System32/Sysprep/ActionFiles/Specialize.xml");
+    if (!QFile::exists(f)) return QStringLiteral("跳过：没有 ") + f;
+    QFile in(f);
+    if (!in.open(QIODevice::ReadOnly)) return err("open(Specialize.xml)");
+    const QByteArray raw = in.readAll();
+    in.close();
+    const bool utf16 = raw.size() >= 2 && (quint8)raw[0] == 0xFF && (quint8)raw[1] == 0xFE;
+    QString text = utf16 ? QString::fromUtf16(reinterpret_cast<const char16_t *>(raw.constData() + 2), (raw.size() - 2) / 2)
+                         : QString::fromUtf8(raw);
+    const QString tag = QStringLiteral("Sysprep_Specialize_Bcd");
+    int removed = 0;
+    // 先删成对标签，再删自闭合标签；两种写法在真机 ActionFiles 里都出现过。
+    for (;;) {
+        const int at = text.indexOf(tag);
+        if (at < 0) break;
+        int start = text.lastIndexOf(QStringLiteral("<sysprepModule"), at);
+        if (start < 0) break;
+        const int close = text.indexOf(QStringLiteral("</sysprepModule>"), at);
+        const int selfClose = text.indexOf(QStringLiteral("/>"), at);
+        int end = -1;
+        if (close >= 0 && (selfClose < 0 || selfClose > close)) end = close + int(qstrlen("</sysprepModule>"));
+        else if (selfClose >= 0) end = selfClose + 2;
+        if (end < 0) break;
+        text.remove(start, end - start);
+        ++removed;
+    }
+    // 顺手清掉被掏空的 <sysprepOrder order="0x1200"></sysprepOrder>
+    QRegularExpression emptyOrder(QStringLiteral("<sysprepOrder[^>]*>\\s*</sysprepOrder>"));
+    int emptied = 0;
+    while (true) {
+        QRegularExpressionMatch m = emptyOrder.match(text);
+        if (!m.hasMatch()) break;
+        text.remove(m.capturedStart(), m.capturedLength());
+        ++emptied;
+    }
+    if (!removed) return QStringLiteral("Specialize.xml 里没有 Sysprep_Specialize_Bcd（无需修改）");
+    QByteArray out;
+    if (utf16) {
+        out.append(char(0xFF)); out.append(char(0xFE));
+        out.append(reinterpret_cast<const char *>(text.utf16()), text.size() * 2);
+    } else {
+        out = text.toUtf8();
+    }
+    QFile o(f);
+    if (!o.open(QIODevice::WriteOnly | QIODevice::Truncate)) return err("write(Specialize.xml)");
+    o.write(out);
+    o.close();
+    return QStringLiteral("已从 Specialize.xml 摘掉 %1 个 Sysprep_Specialize_Bcd 动作（清空 order 元素 %2 个，共 %3 字节）")
+        .arg(removed).arg(emptied).arg(out.size());
+}
+
 // 把离线 SYSTEM 的 Setup 键改成“安装已完成”，让 Windows 直接进 OOBE/桌面。
 // 为什么需要：市面上的精简版/封装版 install.esd/wim 多数是「装机后封装」的镜像，
 // 它们的 SYSTEM\Setup 还带着 SysprepStatus/specialize 状态；这种镜像在新硬件上跑

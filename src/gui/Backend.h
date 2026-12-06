@@ -56,6 +56,7 @@ QString systemHiveSummary(const QString &systemHive);
 QString softwarePathsSummary(const QString &swHive);
 QString registrySetSetupPaths(const QString &systemHive, const QString &systemPartition);
 QString registryRewriteSoftwareDrive(const QString &swHive, const QString &newLetter);
+QString patchSpecializeXml(const QString &winMount);
 QString registrySkipSetup(const QString &systemHive, bool keepOobe = true);
 QString biosBootInstall(const QString &espMount, const QString &winMount, const QString &isoMount);
 
