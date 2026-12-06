@@ -1084,6 +1084,53 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
         check(QFile::exists(p), QStringLiteral("部署产物存在 ") + p);
     }
 
+    // ⑥a 引导扇区与双 BCD 的字节级断言：实机只认这些字节，日志说“成功”不等于能用。
+    {
+        // Windows 卷上的 \Boot\BCD 副本（Sysprep 打开系统存储时按这里找，缺了报 0xC000000F）
+        const QString winBcd = QStringLiteral("/mnt/win/Boot/BCD");
+        check(QFile::exists(winBcd), "Windows 卷存在 \\Boot\\BCD 副本");
+        // 两个位置的 BCD 必须是「能被 Windows 加载器接受的 hive」：regf 头 + 校验和自洽
+        auto hiveOk = [](const QString &p, QString *why) -> bool {
+            QFile f(p);
+            if (!f.open(QIODevice::ReadOnly)) { *why = "打不开"; return false; }
+            QByteArray h = f.read(512);
+            if (h.size() < 512 || h.left(4) != QByteArrayLiteral("regf")) { *why = "不是 regf"; return false; }
+            quint32 stored = quint32(quint8(h[0x1FC])) | (quint32(quint8(h[0x1FD])) << 8)
+                           | (quint32(quint8(h[0x1FE])) << 16) | (quint32(quint8(h[0x1FF])) << 24);
+            quint32 calc = 0;
+            for (int i = 0; i < 0x1FC; i += 4)
+                calc ^= quint32(quint8(h[i])) | (quint32(quint8(h[i + 1])) << 8)
+                      | (quint32(quint8(h[i + 2])) << 16) | (quint32(quint8(h[i + 3])) << 24);
+            const QByteArray s1 = h.mid(4, 4), s2 = h.mid(8, 4);
+            if (stored != calc) { *why = QStringLiteral("校验和 %1 != 计算值 %2").arg(stored, 8, 16, QChar('0')).arg(calc, 8, 16, QChar('0')); return false; }
+            if (s1 != s2) { *why = "seq1 != seq2（加载器会去重放不存在的事务日志）"; return false; }
+            return true;
+        };
+        for (const QString &p : {QStringLiteral("/mnt/esp/Boot/BCD"),
+                                 QStringLiteral("/mnt/esp/EFI/Microsoft/Boot/BCD"),
+                                 winBcd}) {
+            QString why;
+            check(hiveOk(p, &why), QStringLiteral("BCD hive 可被 Windows 加载 ") + p + (why.isEmpty() ? QString() : " (" + why + ")"));
+        }
+        // MBR：引导代码必须是新装载器（存 DL、分区表指针 0x7DBE 那版）
+        if (QFile mf(diskDev); mf.open(QIODevice::ReadOnly)) {
+            QByteArray s = mf.read(512);
+            mf.close();
+            const QByteArray head = QByteArray::fromHex("fa31c08ed0bc007cfb31c08ed8");
+            check(s.mid(0, 12) == head, "MBR 引导代码为新版装载器");
+            check(quint8(s[0x1BE]) == 0x80, "MBR 分区表第一项带激活标志");
+        }
+        // FAT32 VBR：eb 58 90 + 自研代码（0x5A 起不是 bootsect 的多段加载器）
+        if (QFile vf(diskDev + QStringLiteral("1")); vf.open(QIODevice::ReadOnly)) {
+            QByteArray s = vf.read(512);
+            vf.close();
+            check(s.mid(0, 3) == QByteArray::fromHex("eb5890"), "FAT32 VBR 跳转 eb 58 90");
+            check(s.mid(0x5A, 2) == QByteArray::fromHex("31c9"), "FAT32 VBR 0x5A 处为自研加载器代码");
+        }
+        fprintf(stdout, "  引导扇区字节级断言完成\n");
+        fflush(stdout);
+    }
+
     // ⑤ 每页留一张实机截图
     QDir().mkpath(shotDir);
     for (int i = 0; i < tabs->count(); ++i) {

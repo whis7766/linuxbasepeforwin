@@ -764,6 +764,33 @@ static void bcdBackup(const QString &file)
         QFile::copy(file, bak);
 }
 
+// 注册表 hive 的 base block 校验和（regf 头 0x1FC 处的 dword）。
+// Windows 的 hive 加载器会校验它：不匹配就返回 ERROR_FILE_INVALID
+// （bcdedit 报 “The volume for a file has been externally altered so that the opened file
+// is no longer valid”），Sysprep_Specialize_Bcd 于是打不开系统存储、Setup 直接报
+// “Windows Setup could not configure Windows to run on this computer's hardware”。
+// 算法：0x000-0x1FB 按 32 位小端逐字异或；结果为 0xFFFFFFFF→0xFFFFFFFE，为 0→1。
+// 序列号 seq1(0x04)/seq2(0x08) 也必须相等，否则加载器会去重放不存在的 .LOG 事务日志。
+static void bcdFixHiveHeader(const QString &file)
+{
+    QFile f(file);
+    if (!f.open(QIODevice::ReadWrite)) return;
+    QByteArray hdr = f.read(512);
+    if (hdr.size() < 512 || hdr.left(4) != QByteArrayLiteral("regf")) { f.close(); return; }
+    for (int i = 0; i < 4; i++) hdr[0x08 + i] = hdr[0x04 + i];       // seq2 := seq1
+    quint32 sum = 0;
+    for (int i = 0; i < 0x1FC; i += 4)
+        sum ^= quint32(quint8(hdr[i])) | (quint32(quint8(hdr[i + 1])) << 8)
+             | (quint32(quint8(hdr[i + 2])) << 16) | (quint32(quint8(hdr[i + 3])) << 24);
+    if (sum == 0xFFFFFFFFu) sum = 0xFFFFFFFEu;
+    else if (sum == 0) sum = 1;
+    hdr[0x1FC] = char(sum & 0xff);         hdr[0x1FD] = char((sum >> 8) & 0xff);
+    hdr[0x1FE] = char((sum >> 16) & 0xff); hdr[0x1FF] = char((sum >> 24) & 0xff);
+    f.seek(0);
+    f.write(hdr, 512);
+    f.close();
+}
+
 static hive_node_h bcdChildCI(hive_h *h, hive_node_h parent, const QString &name)
 {
     hive_node_h n = hivex_node_get_child(h, parent, name.toUtf8().constData());
@@ -834,7 +861,9 @@ QString bcdCreate(const QString &file, const QString &label, const QString &winr
 
     int r = hivex_commit(h, nullptr, 0);
     hivex_close(h);
-    return r ? err("hivex_commit") : QString("BCD created");
+    if (r) return err("hivex_commit");
+    bcdFixHiveHeader(file);
+    return QStringLiteral("BCD created");
 }
 
 static hive_node_h bcdObjects(hive_h *h, bool create)
@@ -1039,7 +1068,9 @@ QString bcdSetElement(const QString &file, const QString &guid, const QString &e
     int r = hivex_node_set_value(h, n, &sv, 0);
     if (!r) r = hivex_commit(h, nullptr, 0);
     hivex_close(h);
-    return r ? err("hivex set/commit") : QString("element %1 set (%2 bytes)").arg(elem).arg(val.size());
+    if (r) return err("hivex set/commit");
+    bcdFixHiveHeader(file);
+    return QString("element %1 set (%2 bytes)").arg(elem).arg(val.size());
 }
 
 QString bcdDeleteElement(const QString &file, const QString &guid, const QString &elem)
@@ -1052,7 +1083,9 @@ QString bcdDeleteElement(const QString &file, const QString &guid, const QString
     int r = hivex_node_delete_child(h, n);
     if (!r) r = hivex_commit(h, nullptr, 0);
     hivex_close(h);
-    return r ? err("hivex delete/commit") : QString("element %1 deleted; remount/reload BCD in Windows").arg(elem);
+    if (r) return err("hivex delete/commit");
+    bcdFixHiveHeader(file);
+    return QString("element %1 deleted; remount/reload BCD in Windows").arg(elem);
 }
 
 // ---------------- UEFI (efivarfs) ----------------
@@ -1476,21 +1509,33 @@ static QString partitionDeviceHex(const QString &partDev)
 // ---------------- BIOS(MBR) 引导 ----------------
 // 16 位装载器：扫描分区表找激活项 → INT13 扩展读该分区 VBR 到 0:0x7c00 → 跳转执行。
 // 0x7C00 处的原始副本先把整个扇区搬到 0:0x0600 再从那里跑，否则读进来的 VBR 会覆盖
-// 正在执行的代码。装载器本身只有 153 字节，安全落在 0..0x1B7 的引导代码区。
+// 正在执行的代码。装载器本身（含提示串）230 字节，安全落在 0..0x1B7 的引导代码区。
+// 两个坑（实机踩过，别改回去）：
+//   1) 分区表在 0x7C00+0x1BE=0x7DBE，不是 0x7CBE；指错就永远扫不到激活项，
+//      退化成「读 LBA0 无限自举」= 屏幕全黑无输出。
+//   2) BIOS 传进来的 DL 必须自己存下来（0x0500）。原版在这里 pop dx，
+//      弹出的是 0x7C00 处的首两字节，DL 变成垃圾值，INT13 读 VBR 必失败。
 static const unsigned char kMbrCode[] = {
     0xfa, 0x31, 0xc0, 0x8e, 0xd0, 0xbc, 0x00, 0x7c, 0xfb, 0x31, 0xc0, 0x8e,
-    0xd8, 0x8e, 0xc0, 0xbe, 0x00, 0x7c, 0xbf, 0x00, 0x06, 0xb9, 0x00, 0x01,
-    0xf3, 0xa5, 0xea, 0x1f, 0x06, 0x00, 0x00, 0x52, 0xbe, 0xbe, 0x7c, 0xb9,
-    0x04, 0x00, 0x80, 0x3c, 0x80, 0x74, 0x08, 0x83, 0xc6, 0x10, 0xe2, 0xf6,
-    0xbe, 0xbe, 0x7c, 0x66, 0x8b, 0x44, 0x08, 0xbf, 0x00, 0x70, 0xc6, 0x05,
-    0x10, 0xc6, 0x45, 0x01, 0x00, 0xc7, 0x45, 0x02, 0x01, 0x00, 0xc7, 0x45,
-    0x04, 0x00, 0x7c, 0xc7, 0x45, 0x06, 0x00, 0x00, 0x66, 0x89, 0x45, 0x08,
-    0x66, 0xc7, 0x45, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x5a, 0xbe, 0x00, 0x70,
-    0xb4, 0x42, 0xcd, 0x13, 0x72, 0x05, 0xea, 0x00, 0x7c, 0x00, 0x00, 0xbe,
-    0x7e, 0x06, 0xac, 0x84, 0xc0, 0x74, 0x09, 0xb4, 0x0e, 0xbb, 0x07, 0x00,
-    0xcd, 0x10, 0xeb, 0xf2, 0xeb, 0xfe, 0x4d, 0x42, 0x52, 0x3a, 0x20, 0x6e,
-    0x6f, 0x20, 0x61, 0x63, 0x74, 0x69, 0x76, 0x65, 0x20, 0x70, 0x61, 0x72,
-    0x74, 0x69, 0x74, 0x69, 0x6f, 0x6e, 0x0d, 0x0a, 0x00,
+    0xd8, 0x8e, 0xc0, 0x88, 0x16, 0x00, 0x05, 0xbe, 0x00, 0x7c, 0xbf, 0x00,
+    0x06, 0xb9, 0x00, 0x01, 0xf3, 0xa5, 0xea, 0x23, 0x06, 0x00, 0x00, 0x8a,
+    0x16, 0x00, 0x05, 0xbe, 0xbe, 0x7d, 0xb9, 0x04, 0x00, 0x80, 0x3c, 0x80,
+    0x74, 0x0a, 0x83, 0xc6, 0x10, 0xe2, 0xf6, 0xbe, 0xb0, 0x06, 0xeb, 0x3c,
+    0x66, 0x8b, 0x44, 0x08, 0xbf, 0x00, 0x70, 0xc6, 0x05, 0x10, 0xc6, 0x45,
+    0x01, 0x00, 0xc7, 0x45, 0x02, 0x01, 0x00, 0xc7, 0x45, 0x04, 0x00, 0x7c,
+    0xc7, 0x45, 0x06, 0x00, 0x00, 0x66, 0x89, 0x45, 0x08, 0x66, 0xc7, 0x45,
+    0x0c, 0x00, 0x00, 0x00, 0x00, 0xbe, 0x00, 0x70, 0xb4, 0x42, 0xcd, 0x13,
+    0x73, 0x05, 0xbe, 0xd0, 0x06, 0xeb, 0x05, 0xea, 0x00, 0x7c, 0x00, 0x00,
+    0xac, 0x84, 0xc0, 0x74, 0x09, 0xb4, 0x0e, 0xbb, 0x07, 0x00, 0xcd, 0x10,
+    0xeb, 0xf2, 0xeb, 0xfe, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4d, 0x42, 0x52, 0x3a,
+    0x20, 0x6e, 0x6f, 0x20, 0x61, 0x63, 0x74, 0x69, 0x76, 0x65, 0x20, 0x70,
+    0x61, 0x72, 0x74, 0x69, 0x74, 0x69, 0x6f, 0x6e, 0x0d, 0x0a, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x4d, 0x42, 0x52, 0x3a, 0x20, 0x64, 0x69, 0x73,
+    0x6b, 0x20, 0x72, 0x65, 0x61, 0x64, 0x20, 0x65, 0x72, 0x72, 0x6f, 0x72,
+    0x0d, 0x0a,
 };
 
 // 整盘设备：/dev/sda2 -> /dev/sda（走 /sys/class/block 的真实路径）
@@ -1548,6 +1593,41 @@ static QString patchVbrFromTemplate(const QString &partDev, const QString &tmplP
     close(fd);
     return QStringLiteral("已写入分区引导扇区（模板 %1，%2，装载代码 %3 字节）")
         .arg(QFileInfo(tmplPath).fileName(), ntfs ? "NTFS" : "FAT", QString::number(512 - bpbEnd));
+}
+
+// FAT32 硬盘 VBR：bootsect.exe 提取的模板（vbr_fat32.bin）反汇编后是「多段加载器」，
+// 0x7CC3 处 call read 之后 jmp 0x807F，跳到刚读进 0x8000 的数据上继续执行，
+// 与硬盘单段 VBR 的语义不符，实机验证必然黑屏。这里改用自研单段加载器：
+// 只用 LBA 扩展读（INT13 AH=42h），按 BPB 算出 FAT→数据区，扫根目录时 32 字节步进找 BOOTMGR，
+// 按簇链读进 0x2000:0000，最后用 BPB[0x40] 的驱动器号跳过去。
+// 0x00-0x02 固定 eb 58 90（跳进 0x5A），0x0B-0x59 保留目标分区自己的 BPB，0x5A 起放代码。
+static QString patchFat32VbrOwn(const QString &partDev)
+{
+    const QString codePath = QStringLiteral("/usr/share/lbpe/vbr_fat32_own.bin");
+    QFile cf(codePath);
+    if (!cf.open(QIODevice::ReadOnly)) return QStringLiteral("缺少 FAT32 引导代码 ") + codePath;
+    QByteArray code = cf.readAll();
+    cf.close();
+    if (code.size() < 64 || code.size() > 512 - 0x5A)
+        return QStringLiteral("FAT32 引导代码长度异常：%1 字节").arg(code.size());
+
+    int fd = openDev(partDev, O_RDWR);
+    if (fd < 0) return err("open");
+    unsigned char sec[512]{};
+    if (!preadAll(fd, sec, 512, 0)) { close(fd); return err("读 VBR"); }
+    if (!(sec[0x16] == 0 && sec[0x17] == 0 && sec[0x11] == 0 && sec[0x12] == 0)) {
+        close(fd);
+        return QStringLiteral("目标分区 BPB 不是 FAT32：") + partDev;
+    }
+    sec[0] = 0xEB; sec[1] = 0x58; sec[2] = 0x90;
+    memcpy(sec + 3, "MSWIN4.1", 8);
+    memset(sec + 0x5A, 0, 512 - 0x5A);
+    memcpy(sec + 0x5A, code.constData(), size_t(code.size()));
+    sec[510] = 0x55; sec[511] = 0xAA;
+    if (!pwriteAll(fd, sec, 512, 0)) { close(fd); return err("写 VBR"); }
+    close(fd);
+    return QStringLiteral("已写入 FAT32 分区引导扇区（自研单段加载器 %1 字节，BPB 保留原值）")
+        .arg(code.size());
 }
 
 // 把 Windows 媒体里的 boot/etfsboot.com 拼到 NTFS 分区 VBR 上：
@@ -1639,8 +1719,8 @@ QString biosBootInstall(const QString &espMount, const QString &winMount, const 
     // ③ MBR 引导代码（扫描活动分区 → 读其 VBR → 跳转）
     steps << (diskDev.isEmpty() ? QStringLiteral("无法定位整盘设备，未写 MBR 代码") : writeMbrCode(diskDev));
 
-    // ④ 分区 VBR 装载代码：MBR 跳过来之后必须有 nt60 硬盘装载器才能拉起 bootmgr。
-    //    模板随 PE 一起分发（/usr/share/lbpe/vbr_fat32.bin、vbr_ntfs.bin），由 bootsect 提取而来。
+    // ④ 分区 VBR 装载代码：MBR 跳过来之后必须先有能拉起 bootmgr 的加载器。
+    //    FAT32 用自研单段加载器（vbr_fat32_own.bin）；NTFS/FAT16 仍用 bootsect 提取的模板。
     QString vbrKind = QStringLiteral("fat16");
     {
         int fd = openDev(espDev, O_RDONLY);
@@ -1653,7 +1733,24 @@ QString biosBootInstall(const QString &espMount, const QString &winMount, const 
             close(fd);
         }
     }
-    steps << patchVbrFromTemplate(espDev, QStringLiteral("/usr/share/lbpe/vbr_") + vbrKind + QStringLiteral(".bin"));
+    steps << (vbrKind == QStringLiteral("fat32")
+              ? patchFat32VbrOwn(espDev)
+              : patchVbrFromTemplate(espDev, QStringLiteral("/usr/share/lbpe/vbr_") + vbrKind + QStringLiteral(".bin")));
+
+    // ⑤ Windows 卷上也要有一份 \Boot\BCD：真实安装用 bcdboot 时两个位置都会写。
+    //    缺这份时 Sysprep_Specialize_Bcd 打开系统存储直接报 0xC000000F（找不到文件），
+    //    Setup 随即弹 “could not configure Windows to run on this computer's hardware”。
+    QDir().mkpath(winMount + "/Boot");
+    const QString winBcdDst = winMount + "/Boot/BCD";
+    if (!QFile::exists(bcdPath)) {
+        steps << "引导分区没有 BCD，跳过 Windows 卷副本";
+    } else {
+        QFile::remove(winBcdDst);
+        steps << (QFile::copy(bcdPath, winBcdDst)
+                  ? QStringLiteral("已写 Windows 卷 \\Boot\\BCD 副本（Sysprep 打开系统存储用）")
+                  : QStringLiteral("写 Windows 卷 \\Boot\\BCD 失败"));
+        bcdFixHiveHeader(winBcdDst);
+    }
     sync();
     return steps.join('\n');
 }
@@ -1703,7 +1800,9 @@ static QString bcdResetOsEntry(const QString &file, const QString &osGuid, const
     put("250000c2", hive_t_REG_BINARY, one);
     const int r = hivex_commit(h, nullptr, 0);
     hivex_close(h);
-    return r ? err("hivex_commit") : QStringLiteral("已重建 {default} 对象（设备/路径/描述/区域）");
+    if (r) return err("hivex_commit");
+    bcdFixHiveHeader(file);
+    return QStringLiteral("已重建 {default} 对象（设备/路径/描述/区域）");
 }
 
 // 把离线 SYSTEM 里的 MountedDevices 重新绑成“本机磁盘 + 本机分区”：
@@ -2059,6 +2158,21 @@ QString windowsBootRepair(const QString &espMount, const QString &winMount)
             }
         } else {
             steps << "\\Boot\\BCD 已由 legacy 链路写入，UEFI 修复不再覆盖";
+        }
+
+        // Windows 卷上那份 \Boot\BCD 同样要有：Sysprep_Specialize_Bcd 打开系统存储时
+        // 会按 Windows 卷去找，缺了就是 0xC000000F（找不到文件）→ Setup 报硬件不兼容。
+        const QString winBootBcd = winMount + "/Boot/BCD";
+        if (QFile::exists(winBootBcd)) {
+            steps << "Windows 卷 \\Boot\\BCD 已存在（legacy 链路已写，内容一致）";
+        } else {
+            QDir().mkpath(winMount + "/Boot");
+            if (QFile::copy(espBcd, winBootBcd)) {
+                bcdFixHiveHeader(winBootBcd);
+                steps << "已写 Windows 卷 \\Boot\\BCD 副本（Sysprep 打开系统存储用）";
+            } else {
+                steps << "写 Windows 卷 \\Boot\\BCD 失败";
+            }
         }
     }
 
