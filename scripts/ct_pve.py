@@ -49,6 +49,36 @@ def http(url, data=None, headers=None, method=None, raw_body=None):
         return r.status, body
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def download(url, out_path, headers=None, timeout=1800):
+    """跟随 302 但丢弃 Authorization（GitHub 产物会跳到带 SAS 的 Azure 地址）"""
+    h = {"User-Agent": "lbpe-ct/1.0"}
+    h.update(headers or {})
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        r = opener.open(urllib.request.Request(url, headers=h), timeout=timeout)
+    except urllib.error.HTTPError as e:
+        if e.code in (301, 302, 303, 307, 308):
+            r = urllib.request.urlopen(
+                urllib.request.Request(e.headers["Location"], headers={"User-Agent": "lbpe-ct/1.0"}),
+                context=CTX, timeout=timeout)
+        else:
+            raise
+    total = 0
+    with r, open(out_path, "wb") as f:
+        while True:
+            chunk = r.read(1024 * 256)
+            if not chunk:
+                break
+            f.write(chunk)
+            total += len(chunk)
+    return total
+
+
 def pve_login():
     base = "https://" + CONF["pve_host"]
     form = urllib.parse.urlencode({"username": CONF["pve_user"], "password": CONF["pve_pass"]}).encode()
@@ -115,9 +145,8 @@ def gh_artifact(run_id, name, storage="llm"):
     aid = hit["id"]
     print(f"[产物] {name} id={aid} {hit['size_in_bytes']/2**20:.1f}MB", flush=True)
     out = f"/tmp/artifact_{aid}.zip"
-    st, body = http(f"https://api.github.com/repos/{repo}/actions/artifacts/{aid}/zip", headers=auth)
-    open(out, "wb").write(body)
-    print(f"[下载] {len(body)/2**20:.1f}MB -> {out}", flush=True)
+    n = download(f"https://api.github.com/repos/{repo}/actions/artifacts/{aid}/zip", out, headers=auth)
+    print(f"[下载] {n/2**20:.1f}MB -> {out}", flush=True)
     d = f"/tmp/artifact_{aid}"
     os.makedirs(d, exist_ok=True)
     with zipfile.ZipFile(out) as z:
