@@ -2080,7 +2080,7 @@ QString samEnableBuiltinAdmin(const QString &winMount, const QString &password)
             hive_type t{};
             size_t len = 0;
             char *raw = hivex_value_value(h, vals[i], &t, &len);
-            if (raw) { out->assign(raw, int(len)); free(raw); }
+            if (raw) { *out = QByteArray(raw, int(len)); free(raw); }
             if (typeOut) *typeOut = t;
             ok = true;
             break;
