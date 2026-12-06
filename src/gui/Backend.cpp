@@ -1516,6 +1516,40 @@ static QString writeMbrCode(const QString &diskDev)
     return QStringLiteral("已写入 MBR 引导代码（%1 字节）").arg(int(sizeof kMbrCode));
 }
 
+// 把硬盘引导扇区模板（bootsect /nt60 写入的 512 字节）落到分区 VBR：
+// 0x00-0x02 跳转指令与 0x03-0x0A OEM 标识取自模板，BPB 区保留目标分区原值，
+// BPB 之后整段换成模板的装载代码，末尾补 55AA。NTFS 的 BPB 到 0x53，FAT 的到 0x59。
+static QString patchVbrFromTemplate(const QString &partDev, const QString &tmplPath)
+{
+    QFile tf(tmplPath);
+    if (!tf.open(QIODevice::ReadOnly)) return QStringLiteral("缺少引导扇区模板 ") + tmplPath;
+    QByteArray t = tf.read(512);
+    tf.close();
+    if (t.size() < 512) return QStringLiteral("引导扇区模板不足 512 字节：") + tmplPath;
+
+    int fd = openDev(partDev, O_RDWR);
+    if (fd < 0) return err("open");
+    unsigned char sec[512]{};
+    if (!preadAll(fd, sec, 512, 0)) { close(fd); return err("读 VBR"); }
+
+    const bool ntfs = (sec[3] == 'N' && sec[4] == 'T' && sec[5] == 'F' && sec[6] == 'S');
+    bool fat32 = false;
+    if (!ntfs) {
+        // BPB: 0x16 FATSz16=0 且 0x11 RootEntCnt=0 → FAT32
+        const unsigned char *p = sec;
+        fat32 = (p[0x16] == 0 && p[0x17] == 0 && p[0x11] == 0 && p[0x12] == 0);
+    }
+    const size_t bpbEnd = ntfs ? 0x54 : (fat32 ? 0x5A : 0x3E);   // 从这里开始是装载代码
+    memcpy(sec, t.constData(), 0x0B);                                     // jmp + OEM
+    memcpy(sec + bpbEnd, t.constData() + bpbEnd, 512 - bpbEnd);           // 装载代码
+    sec[510] = 0x55; sec[511] = 0xAA;
+
+    if (!pwriteAll(fd, sec, 512, 0)) { close(fd); return err("写 VBR"); }
+    close(fd);
+    return QStringLiteral("已写入分区引导扇区（模板 %1，%2，装载代码 %3 字节）")
+        .arg(QFileInfo(tmplPath).fileName(), ntfs ? "NTFS" : "FAT", QString::number(512 - bpbEnd));
+}
+
 // 把 Windows 媒体里的 boot/etfsboot.com 拼到 NTFS 分区 VBR 上：
 // 0x00-0x0A 用 etfsboot 的跳转/OEM，0x0B-0x53 保留原有的 NTFS BPB，
 // 0x54 之后整段换成 etfsboot 的装载代码（bootsect /nt60 就是这么做的）。
@@ -1605,9 +1639,21 @@ QString biosBootInstall(const QString &espMount, const QString &winMount, const 
     // ③ MBR 引导代码（扫描活动分区 → 读其 VBR → 跳转）
     steps << (diskDev.isEmpty() ? QStringLiteral("无法定位整盘设备，未写 MBR 代码") : writeMbrCode(diskDev));
 
-    // ④ 分区 VBR 装载代码：etfsboot.com 是 El Torito 光盘装载器，直接当硬盘 VBR 会跑飞；
-    //    硬盘 nt60 VBR 模板需从 bootsect 提取，暂保持格式化生成的 VBR，留待后续补。
-    steps << QStringLiteral("VBR 装载代码：暂保持原样（待接入硬盘 nt60 引导扇区模板）");
+    // ④ 分区 VBR 装载代码：MBR 跳过来之后必须有 nt60 硬盘装载器才能拉起 bootmgr。
+    //    模板随 PE 一起分发（/usr/share/lbpe/vbr_fat32.bin、vbr_ntfs.bin），由 bootsect 提取而来。
+    QString vbrKind = QStringLiteral("fat16");
+    {
+        int fd = openDev(espDev, O_RDONLY);
+        if (fd >= 0) {
+            unsigned char s[512]{};
+            if (preadAll(fd, s, 512, 0)) {
+                if (s[3] == 'N' && s[4] == 'T' && s[5] == 'F' && s[6] == 'S') vbrKind = QStringLiteral("ntfs");
+                else if (s[0x16] == 0 && s[0x17] == 0 && s[0x11] == 0 && s[0x12] == 0) vbrKind = QStringLiteral("fat32");
+            }
+            close(fd);
+        }
+    }
+    steps << patchVbrFromTemplate(espDev, QStringLiteral("/usr/share/lbpe/vbr_") + vbrKind + QStringLiteral(".bin"));
     sync();
     return steps.join('\n');
 }
