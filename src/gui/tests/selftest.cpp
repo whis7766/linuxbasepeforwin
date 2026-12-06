@@ -1058,26 +1058,39 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
         fflush(stdout);
         check(rr.startsWith(QStringLiteral("MountedDevices")), "GUI 重绑盘符映射");
 
-        // ⑥c 摘掉 specialize 里的 BCD 动作：这一步在 PE 部署出来的盘上恒 0xC000000F，
-        //    引导文件本工具已写好，摘掉它 specialize 才能走完并进 OOBE 建账户。
-        {
-            step(QStringLiteral("步骤5c2/6 摘掉 specialize 的 BCD 动作"));
+        // ⑥c 预置首次启动账户（封装镜像的正式路径）：跳过 SetupPlatform，让 winlogon
+        //    首次启动以 SYSTEM 跑一次性脚本建本地管理员，然后自动重启进登录界面。
+        //    真机实证：Specialize.xml 里删组件声明会让 SetupPlatform 连日志都不写就中止，
+        //    所以默认不再动 Specialize.xml，改走这条纯注册表路径。
+        if (!qEnvironmentVariableIsEmpty("LBPE_PATCH_SPECIALIZE")) {
+            step(QStringLiteral("步骤5c2/6 摘掉 specialize 的 BCD 动作（可选）"));
             const QString sx = bk::patchSpecializeXml(QStringLiteral("/mnt/win"));
             fprintf(stdout, "  specialize.xml: %s\n", sx.toUtf8().constData());
             fflush(stdout);
-            QFile xf(QStringLiteral("/mnt/win/Windows/System32/Sysprep/ActionFiles/Specialize.xml"));
-            if (xf.open(QIODevice::ReadOnly)) {
-                const QByteArray r = xf.readAll(); xf.close();
-                const bool ok = !r.contains("Sysprep_Specialize_Bcd");
-                check(ok, "Specialize.xml 已不含 Sysprep_Specialize_Bcd");
-                check(!r.contains("Sysprep-SpBcd"), "Specialize.xml 已不含 SpBcd 组件声明");
-                fprintf(stdout, "  specialize.xml size=%d bcd_removed=%d\n", int(r.size()), int(ok));
+        }
+
+        const QString skipSetup = qEnvironmentVariable("LBPE_SKIP_SETUP", "0");
+        const QString provision = qEnvironmentVariable("LBPE_PROVISION", skipSetup == QStringLiteral("1") ? QStringLiteral("0") : QStringLiteral("1"));
+        if (provision == QStringLiteral("1")) {
+            step(QStringLiteral("步骤5c3/6 预置首次启动账户"));
+            const QString user = qEnvironmentVariable("LBPE_PROVISION_USER", "lbpe");
+            const QString pass = qEnvironmentVariable("LBPE_PROVISION_PASS", "lbpe123");
+            const QString pr = bk::provisionFirstBootAccount(QStringLiteral("/mnt/win"), user, pass);
+            fprintf(stdout, "  provision: %s\n", pr.toUtf8().constData());
+            fflush(stdout);
+            check(pr.startsWith(QStringLiteral("已预置")), "预置首次启动账户");
+            QFile sf(QStringLiteral("/mnt/win/Windows/lbpe-provision.cmd"));
+            if (sf.open(QIODevice::ReadOnly)) {
+                const QByteArray r = sf.readAll(); sf.close();
+                check(r.contains("net user " + user.toUtf8()), "预置脚本含 net user");
             }
+            fprintf(stdout, "---- SYSTEM hive（预置账户后）----\n%s\n",
+                    bk::systemHiveSummary(sysHive).toUtf8().constData());
         }
 
         // ⑥d 跳过首装阶段（兜底开关，默认关）：封装版 ESD 若连 specialize 都跑不完，
         //    置 LBPE_SKIP_SETUP=1 直接标记安装完成，代价是镜像里没有可用账户。
-        if (qEnvironmentVariable("LBPE_SKIP_SETUP", "0") == "1") {
+        if (skipSetup == QStringLiteral("1")) {
             step(QStringLiteral("步骤5d/6 标记安装完成（跳过 specialize）"));
             const QString sk = bk::registrySkipSetup(sysHive, true);
             fprintf(stdout, "  skipsetup: %s\n", sk.toUtf8().constData());

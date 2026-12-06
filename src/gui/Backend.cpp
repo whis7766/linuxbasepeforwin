@@ -1933,6 +1933,86 @@ QString registrySkipSetup(const QString &systemHive, bool keepOobe)
     return r ? err("hivex_commit(SYSTEM)") : QStringLiteral("SYSTEM\\Setup 已标记安装完成（SetupType=0/SystemSetupInProgress=0/OOBEInProgress=%1，hive 头校验和已重算）").arg(keepOobe ? 1 : 0);
 }
 
+// 首次启动预置账户（封装镜像的兜底路径）。
+// 为什么这么做：捕获/封装的 install.esd 在新硬件上第一次启动就跑 specialize，
+// 往往死在 Sysprep_Specialize_Bcd（0xC000000F，打不开系统 BCD 存储），SetupPlatform
+// 随即中止，弹出 “Windows Setup could not configure…/could not complete the installation”，
+// 也永远建不出账户。实机验证过可行的做法：跳过 SetupPlatform，让 winlogon 在首次启动时
+// 以 SYSTEM 身份跑一个一次性 cmd —— 用 net user 建本地管理员，然后把 Setup 状态清成
+// 「已安装完成」并重启；第二次启动就是正常登录界面，用这个账户直接进桌面。
+QString provisionFirstBootAccount(const QString &winMount, const QString &user, const QString &pass)
+{
+    if (user.trimmed().isEmpty() || pass.isEmpty())
+        return QStringLiteral("账户名和密码都不能为空");
+    // cmd 脚本里没有安全转义手段，账户/密码限制成安全字符。
+    for (const QChar ch : user + pass) {
+        if (!(ch.isLetterOrNumber() || ch == QLatin1Char('_') || ch == QLatin1Char('-') || ch == QLatin1Char('.') || ch == QLatin1Char('@')))
+            return QStringLiteral("账户名/密码只允许字母数字 . _ - @（避免 cmd 转义问题）");
+    }
+    const QString winDir = winMount + QStringLiteral("/Windows");
+    if (!QDir(winDir).exists()) return QStringLiteral("找不到 Windows 目录 ") + winDir;
+
+    const QString scriptPath = winDir + QStringLiteral("/lbpe-provision.cmd");
+    QStringList lines;
+    lines << QStringLiteral("@echo off")
+          << QStringLiteral("net user %1 %2 /add").arg(user, pass)
+          << QStringLiteral("net localgroup administrators %1 /add").arg(user)
+          << QStringLiteral("reg add HKLM\\SYSTEM\\Setup /v SetupType /t REG_DWORD /d 0 /f")
+          << QStringLiteral("reg add HKLM\\SYSTEM\\Setup /v SystemSetupInProgress /t REG_DWORD /d 0 /f")
+          << QStringLiteral("reg add HKLM\\SYSTEM\\Setup /v OOBEInProgress /t REG_DWORD /d 0 /f")
+          << QStringLiteral("reg add HKLM\\SYSTEM\\Setup /v SetupPhase /t REG_DWORD /d 0 /f")
+          << QStringLiteral("reg add HKLM\\SYSTEM\\Setup /v RestartSetup /t REG_DWORD /d 0 /f")
+          << QStringLiteral("reg delete HKLM\\SYSTEM\\Setup /v CmdLine /f")
+          << QStringLiteral("del \"%~f0\"")
+          << QStringLiteral("shutdown /r /t 5");
+    QByteArray body = lines.join(QStringLiteral("\r\n")).toUtf8();
+    body.append("\r\n");
+    QFile sf(scriptPath);
+    if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) return err("write(lbpe-provision.cmd)");
+    sf.write(body);
+    sf.close();
+
+    const QString sysHive = winMount + QStringLiteral("/Windows/System32/config/SYSTEM");
+    hive_h *h = hivex_open(sysHive.toUtf8().constData(), HIVEX_OPEN_WRITE);
+    if (!h) return err("hivex_open(SYSTEM)");
+    hive_node_h setup = bcdChildCI(h, hivex_root(h), QStringLiteral("Setup"));
+    if (!setup) { hivex_close(h); return QStringLiteral("SYSTEM 里没有 Setup 键"); }
+    auto setDword = [&](const char *name, quint32 v) {
+        struct hive_set_value sv{};
+        QByteArray nm(name);
+        quint32 val = v;
+        sv.key = nm.data();
+        sv.t = hive_t_REG_DWORD;
+        sv.len = 4;
+        sv.value = reinterpret_cast<char *>(&val);
+        hivex_node_set_value(h, setup, &sv, 0);
+    };
+    auto setString = [&](const char *name, const QString &v) {
+        struct hive_set_value sv{};
+        QByteArray nm(name);
+        QByteArray val = v.toUtf8();
+        val.append('\0');                      // REG_SZ 需要结尾 NUL
+        sv.key = nm.data();
+        sv.t = hive_t_REG_SZ;
+        sv.len = val.size();
+        sv.value = val.data();
+        hivex_node_set_value(h, setup, &sv, 0);
+    };
+    // SetupType=2 + SystemSetupInProgress=1：让 winlogon 走“安装阶段”分支去执行 CmdLine。
+    setDword("SetupType", 2);
+    setDword("SystemSetupInProgress", 1);
+    setDword("SetupPhase", 0);
+    setDword("RestartSetup", 0);
+    setDword("OOBEInProgress", 0);
+    setDword("SetupShutdownRequired", 0);
+    setString("CmdLine", QStringLiteral("C:\\Windows\\System32\\cmd.exe /c C:\\Windows\\lbpe-provision.cmd"));
+    const int r = hivex_commit(h, nullptr, 0);
+    hivex_close(h);
+    if (r == 0) bcdFixHiveHeader(sysHive);
+    if (r) return err("hivex_commit(SYSTEM)");
+    return QStringLiteral("已预置首次启动账户 %1（脚本 %2，Setup\\CmdLine 指向它；首次启动建号后自动重启进登录界面）").arg(user, scriptPath);
+}
+
 // 把离线 SYSTEM 里的 MountedDevices 重新绑成“本机磁盘 + 本机分区”：
 // 镜像多半是从别的机器上捕获的，MountedDevices 里还留着那台机器的磁盘签名/偏移，
 // Windows 首次启动时 SetupPlatform 会判定“文件路径非法（没有保证盘符一致）”，
