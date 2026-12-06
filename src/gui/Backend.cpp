@@ -1853,7 +1853,22 @@ QString patchSpecializeXml(const QString &winMount)
         text.remove(m.capturedStart(), m.capturedLength());
         ++emptied;
     }
-    if (!removed) return QStringLiteral("Specialize.xml 里没有 Sysprep_Specialize_Bcd（无需修改）");
+    // 真机教训：这些组件是用平坦的 <assemblyIdentity name="...SpBcd"> 声明的（没有 <assembly> 包裹）。
+    // 只删 sysprepModule 会留下空组件声明，Setup 报「No actions were found for component
+    // Microsoft-Windows-Sysprep-SpBcd」(0x0f00be) 后整轮 specialize 失败。
+    // 所以 assemblyIdentity（x86 与 amd64/wow64 两处）要一并摘掉，让组件在 XML 里彻底消失。
+    int ids = 0;
+    QRegularExpression idPair(QStringLiteral("<assemblyIdentity[^>]*Sysprep-SpBcd[^>]*>\\s*</assemblyIdentity>"));
+    QRegularExpression idSelf(QStringLiteral("<assemblyIdentity[^>]*Sysprep-SpBcd[^>]*/>"));
+    for (;;) {
+        QRegularExpressionMatch m = idPair.match(text);
+        if (m.hasMatch()) { text.remove(m.capturedStart(), m.capturedLength()); ++ids; continue; }
+        m = idSelf.match(text);
+        if (!m.hasMatch()) break;
+        text.remove(m.capturedStart(), m.capturedLength());
+        ++ids;
+    }
+    if (!removed && !ids && !emptied) return QStringLiteral("Specialize.xml 里没有 Sysprep_Specialize_Bcd（无需修改）");
     QByteArray out;
     if (utf16) {
         out.append(char(0xFF)); out.append(char(0xFE));
@@ -1865,8 +1880,8 @@ QString patchSpecializeXml(const QString &winMount)
     if (!o.open(QIODevice::WriteOnly | QIODevice::Truncate)) return err("write(Specialize.xml)");
     o.write(out);
     o.close();
-    return QStringLiteral("已从 Specialize.xml 摘掉 %1 个 Sysprep_Specialize_Bcd 动作（清空 order 元素 %2 个，共 %3 字节）")
-        .arg(removed).arg(emptied).arg(out.size());
+    return QStringLiteral("已从 Specialize.xml 摘掉 %1 个 Sysprep_Specialize_Bcd 动作 / %2 个组件声明（清空 order 元素 %3 个，共 %4 字节）")
+        .arg(removed).arg(ids).arg(emptied).arg(out.size());
 }
 
 // 把离线 SYSTEM 的 Setup 键改成“安装已完成”，让 Windows 直接进 OOBE/桌面。

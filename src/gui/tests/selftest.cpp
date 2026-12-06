@@ -1070,6 +1070,7 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
                 const QByteArray r = xf.readAll(); xf.close();
                 const bool ok = !r.contains("Sysprep_Specialize_Bcd");
                 check(ok, "Specialize.xml 已不含 Sysprep_Specialize_Bcd");
+                check(!r.contains("Sysprep-SpBcd"), "Specialize.xml 已不含 SpBcd 组件声明");
                 fprintf(stdout, "  specialize.xml size=%d bcd_removed=%d\n", int(r.size()), int(ok));
             }
         }
