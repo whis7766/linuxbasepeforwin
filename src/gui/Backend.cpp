@@ -1894,9 +1894,16 @@ QString registrySkipSetup(const QString &systemHive, bool keepOobe)
         sv.value = reinterpret_cast<char *>(&val);
         hivex_node_set_value(h, setup, &sv, 0);
     };
-    auto delValue = [&](const char *name) {
-        hive_value_h v = hivex_node_get_value(h, setup, name);
-        if (v) hivex_node_delete_value(h, setup, name);
+    // 这版 hivex 没有 hivex_node_delete_value，用“写空 REG_SZ”代替删除。
+    auto clearString = [&](const char *name) {
+        struct hive_set_value sv{};
+        QByteArray nm(name);
+        QByteArray val; val.append("\0\0", 2);
+        sv.key = nm.data();
+        sv.t = hive_t_REG_SZ;
+        sv.len = val.size();
+        sv.value = val.data();
+        hivex_node_set_value(h, setup, &sv, 0);
     };
 
     setDword("SetupType", 0);                 // 0 = 安装已完成，不再跑 SetupPlatform
@@ -1904,12 +1911,10 @@ QString registrySkipSetup(const QString &systemHive, bool keepOobe)
     setDword("SetupPhase", 0);
     setDword("RestartSetup", 0);
     setDword("OOBEInProgress", keepOobe ? 1 : 0);
-    setDword("CmdLine", 0);                   // 下面直接删掉，避免残留 windeploy/setup.exe
-    delValue("CmdLine");
+    clearString("CmdLine");                   // 清掉 specialize/oobe 的续跑命令行
     const int r = hivex_commit(h, nullptr, 0);
     hivex_close(h);
-    int fix = 0;
-    if (r == 0) { bcdFixHiveHeader(systemHive); ++fix; }
+    if (r == 0) bcdFixHiveHeader(systemHive);
     return r ? err("hivex_commit(SYSTEM)") : QStringLiteral("SYSTEM\\Setup 已标记安装完成（SetupType=0/SystemSetupInProgress=0/OOBEInProgress=%1，hive 头校验和已重算）").arg(keepOobe ? 1 : 0);
 }
 
