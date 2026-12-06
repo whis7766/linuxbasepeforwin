@@ -59,6 +59,7 @@ QString registryRewriteSoftwareDrive(const QString &swHive, const QString &newLe
 QString patchSpecializeXml(const QString &winMount);
 QString registrySkipSetup(const QString &systemHive, bool keepOobe = true);
 QString provisionFirstBootAccount(const QString &winMount, const QString &user, const QString &pass);
+QString samEnableBuiltinAdmin(const QString &winMount, const QString &password);
 QString biosBootInstall(const QString &espMount, const QString &winMount, const QString &isoMount);
 
 // NTFS via mount(2) + xattr syscalls

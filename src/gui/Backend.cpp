@@ -2013,6 +2013,141 @@ QString provisionFirstBootAccount(const QString &winMount, const QString &user, 
     return QStringLiteral("已预置首次启动账户 %1（脚本 %2，Setup\\CmdLine 指向它；首次启动建号后自动重启进登录界面）").arg(user, scriptPath);
 }
 
+// 离线启用内置Administrator（SAM 手术）。
+// 结构依据 chntpw 的 sam.h：V 的前 0xCC 字节是"指针/长度表"，数据基址是 V+0xCC；
+// 用户名 0x0C/0x10，LM 哈希 0x9C/0xA0，NT 哈希 0xA8/0xAC；F 里的 ACB 位在 0x38（16 位），
+// ACB_DISABLED=0x0001、ACB_PWNOTREQ=0x0004、ACB_NORMAL=0x0010。
+// 用途：封装镜像跳过 SetupPlatform 后没有可用账户，启用内置管理员（可带密码）才能进桌面。
+static void md4Hash(const QByteArray &in, unsigned char out[16])
+{
+    auto rol = [](quint32 x, int s) { return (x << s) | (x >> (32 - s)); };
+    quint32 a = 0x67452301u, b = 0xefcdab89u, c = 0x98badcfeu, d = 0x10325476u;
+    const int blocks = int((in.size() + 8) / 64) + 1;
+    QByteArray buf((blocks) * 64, '\0');
+    memcpy(buf.data(), in.constData(), size_t(in.size()));
+    const quint64 bits = quint64(in.size()) * 8;
+    for (int i = 0; i < 8; i++) buf[in.size() + i] = char((bits >> (8 * i)) & 0xFF);
+    for (int off = 0; off < buf.size(); off += 64) {
+        quint32 x[16];
+        for (int i = 0; i < 16; i++)
+            x[i] = quint32(quint8(buf[off + 4 * i])) | (quint32(quint8(buf[off + 4 * i + 1])) << 8)
+                 | (quint32(quint8(buf[off + 4 * i + 2])) << 16) | (quint32(quint8(buf[off + 4 * i + 3])) << 24);
+        quint32 aa = a, bb = b, cc = c, dd = d;
+        auto F = [](quint32 X, quint32 Y, quint32 Z) { return (X & Y) | (~X & Z); };
+        auto G = [](quint32 X, quint32 Y, quint32 Z) { return (X & Y) | (X & Z) | (Y & Z); };
+        auto H = [](quint32 X, quint32 Y, quint32 Z) { return X ^ Y ^ Z; };
+        for (int i = 0; i < 16; i++) {
+            quint32 t = rol(a + F(b, c, d) + x[i], (i % 4 == 0) ? 3 : (i % 4 == 1) ? 7 : (i % 4 == 2) ? 11 : 19);
+            a = d; d = c; c = b; b = t;
+        }
+        for (int i = 0; i < 16; i++) {
+            const int k = (i % 4) * 4 + (i / 4);
+            quint32 t = rol(a + G(b, c, d) + x[k] + 0x5a827999u, (i % 4 == 0) ? 3 : (i % 4 == 1) ? 5 : (i % 4 == 2) ? 9 : 13);
+            a = d; d = c; c = b; b = t;
+        }
+        static const int ord[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+        for (int i = 0; i < 16; i++) {
+            quint32 t = rol(a + H(b, c, d) + x[ord[i]] + 0x6ed9eba1u, (i % 4 == 0) ? 3 : (i % 4 == 1) ? 9 : (i % 4 == 2) ? 11 : 15);
+            a = d; d = c; c = b; b = t;
+        }
+        a = aa + a; b = bb + b; c = cc + c; d = dd + d;
+    }
+    const quint32 h[4] = {a, b, c, d};
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) out[4 * i + j] = (unsigned char)((h[i] >> (8 * j)) & 0xFF);
+}
+
+QString samEnableBuiltinAdmin(const QString &winMount, const QString &password)
+{
+    const QString samPath = winMount + QStringLiteral("/Windows/System32/config/SAM");
+    if (!QFile::exists(samPath)) return QStringLiteral("找不到 ") + samPath;
+    hive_h *h = hivex_open(samPath.toUtf8().constData(), HIVEX_OPEN_WRITE);
+    if (!h) return err("hivex_open(SAM)");
+    hive_node_h n = hivex_root(h);
+    for (const char *step : {"SAM", "Domains", "Account", "Users", "000001F4"}) {
+        n = bcdChildCI(h, n, QString::fromLatin1(step));
+        if (!n) { hivex_close(h); return QStringLiteral("SAM 里找不到 SAM\\Domains\\Account\\Users\\000001F4（内置管理员）"); }
+    }
+    auto getVal = [&](const char *want, QByteArray *out, hive_type *typeOut) -> bool {
+        hive_value_h *vals = hivex_node_values(h, n);
+        if (!vals) return false;
+        bool ok = false;
+        for (int i = 0; vals[i]; i++) {
+            char *k = hivex_value_key(h, vals[i]);
+            const QString kn = k ? QString::fromUtf8(k) : QString();
+            free(k);
+            if (kn.compare(QString::fromLatin1(want), Qt::CaseInsensitive) != 0) continue;
+            hive_type t{};
+            size_t len = 0;
+            char *raw = hivex_value_value(h, vals[i], &t, &len);
+            if (raw) { out->assign(raw, int(len)); free(raw); }
+            if (typeOut) *typeOut = t;
+            ok = true;
+            break;
+        }
+        free(vals);
+        return ok;
+    };
+    QByteArray vData, fData;
+    hive_type vt{}, ft{};
+    if (!getVal("V", &vData, &vt) || !getVal("F", &fData, &ft)) { hivex_close(h); return QStringLiteral("000001F4 里没有 V/F 值"); }
+    if (vData.size() < 0xCC || fData.size() < 0x40) { hivex_close(h); return QStringLiteral("V/F 结构长度异常，放弃修改"); }
+
+    const quint16 acb0 = quint16(quint8(fData[0x38]) | (quint16(quint8(fData[0x39])) << 8));
+    quint16 acb = quint16(acb0 & ~0x0001u);      // 清 ACB_DISABLED
+    acb = quint16(acb | 0x0004u);                 // 置 ACB_PWNOTREQ（空密码也允许登录）
+    if (!(acb & 0x0010u)) acb = quint16(acb | 0x0010u);  // ACB_NORMAL
+    fData[0x38] = char(acb & 0xFF);
+    fData[0x39] = char((acb >> 8) & 0xFF);
+
+    auto le32 = [&](int off) {
+        return quint32(quint8(vData[off])) | (quint32(quint8(vData[off + 1])) << 8)
+             | (quint32(quint8(vData[off + 2])) << 16) | (quint32(quint8(vData[off + 3])) << 24);
+    };
+    const quint32 lmLen = le32(0xA0), lmOfs = le32(0x9C);
+    const quint32 ntLen = le32(0xAC), ntOfs = le32(0xA8);
+    const int base = 0xCC;
+    QString hashNote;
+    if (password.isEmpty()) {
+        for (quint32 i = 0; i < lmLen && i < 32 && int(base + lmOfs + i) < vData.size(); i++) vData[int(base + lmOfs) + int(i)] = 0;
+        for (quint32 i = 0; i < ntLen && i < 32 && int(base + ntOfs + i) < vData.size(); i++) vData[int(base + ntOfs) + int(i)] = 0;
+        hashNote = QStringLiteral("密码已清空（哈希置零）");
+    } else {
+        QByteArray u16;
+        for (const QChar ch : password) {
+            u16.append(char(ch.unicode() & 0xFF));
+            u16.append(char((ch.unicode() >> 8) & 0xFF));
+        }
+        unsigned char nt[16];
+        md4Hash(u16, nt);
+        if (ntLen >= 16 && int(base + ntOfs) + 16 <= vData.size()) {
+            memcpy(vData.data() + base + ntOfs, nt, 16);
+            for (quint32 i = 0; i < lmLen && i < 32 && int(base + lmOfs + i) < vData.size(); i++) vData[int(base + lmOfs) + int(i)] = 0;
+            hashNote = QStringLiteral("NT 哈希已写入（LM 置零）");
+        } else {
+            hivex_close(h);
+            return QStringLiteral("V 里找不到 16 字节 NT 哈希区（offset=%1 len=%2）").arg(ntOfs).arg(ntLen);
+        }
+    }
+    auto putVal = [&](const char *name, const QByteArray &data) {
+        struct hive_set_value sv{};
+        QByteArray nm(name);
+        sv.key = nm.data();
+        sv.t = hive_t_REG_BINARY;
+        sv.len = size_t(data.size());
+        sv.value = const_cast<char *>(data.constData());
+        hivex_node_set_value(h, n, &sv, 0);
+    };
+    putVal("V", vData);
+    putVal("F", fData);
+    const int r = hivex_commit(h, nullptr, 0);
+    hivex_close(h);
+    if (r) return err("hivex_commit(SAM)");
+    bcdFixHiveHeader(samPath);
+    return QStringLiteral("已启用内置 Administrator（ACB 0x%1→0x%2，%3，SAM 头校验和已重算）")
+        .arg(acb0, 4, 16, QChar('0')).arg(acb, 4, 16, QChar('0')).arg(hashNote);
+}
+
 // 把离线 SYSTEM 里的 MountedDevices 重新绑成“本机磁盘 + 本机分区”：
 // 镜像多半是从别的机器上捕获的，MountedDevices 里还留着那台机器的磁盘签名/偏移，
 // Windows 首次启动时 SetupPlatform 会判定“文件路径非法（没有保证盘符一致）”，

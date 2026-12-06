@@ -1069,8 +1069,8 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
             fflush(stdout);
         }
 
-        const QString skipSetup = qEnvironmentVariable("LBPE_SKIP_SETUP", "0");
-        const QString provision = qEnvironmentVariable("LBPE_PROVISION", skipSetup == QStringLiteral("1") ? QStringLiteral("0") : QStringLiteral("1"));
+        const QString skipSetup = qEnvironmentVariable("LBPE_SKIP_SETUP", "1");
+        const QString provision = qEnvironmentVariable("LBPE_PROVISION", "0");  // Setup\CmdLine 方式真机会让 winlogon 崩，默认关
         if (provision == QStringLiteral("1")) {
             step(QStringLiteral("步骤5c3/6 预置首次启动账户"));
             const QString user = qEnvironmentVariable("LBPE_PROVISION_USER", "lbpe");
@@ -1098,6 +1098,11 @@ static int runDeployGui(const QString &diskDev, const QString &isoDev, const QSt
             check(sk.startsWith(QStringLiteral("SYSTEM")), "SYSTEM\\Setup 标记安装完成");
             fprintf(stdout, "---- SYSTEM hive（跳过首装后）----\n%s\n",
                     bk::systemHiveSummary(sysHive).toUtf8().constData());
+            step(QStringLiteral("步骤5d2/6 启用内置 Administrator"));
+            const QString ap = bk::samEnableBuiltinAdmin(QStringLiteral("/mnt/win"), qEnvironmentVariable("LBPE_ADMIN_PASS", ""));
+            fprintf(stdout, "  samadmin: %s\n", ap.toUtf8().constData());
+            fflush(stdout);
+            check(ap.startsWith(QStringLiteral("已启用")), "启用内置 Administrator");
         }
     }
 
