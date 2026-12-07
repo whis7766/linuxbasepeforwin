@@ -52,10 +52,13 @@ static bool capBit(const QVector<quint64> &words, int bit)
 
 struct PointerDev { QString path; bool absolute = false; };
 
+// 指针设备选择：优先绝对坐标平板（QEMU/PVE VNC 的指针事件只会落到 QEMU USB
+// Tablet 上，PS/2 相对鼠标收不到任何事件；只有绝对设备才能让远程控制台点到
+// 正确位置）。其次才是相对鼠标（真机 USB/PS2 鼠标）。
 static PointerDev findPointer()
 {
     QDir dir(QStringLiteral("/sys/class/input"));
-    PointerDev fallback, mouse;
+    PointerDev fallback, mouse, tablet;
     for (const QString &name : dir.entryList({QStringLiteral("event*")}, QDir::Dirs | QDir::NoDotAndDotDot)) {
         const QString base = QStringLiteral("/sys/class/input/") + name + QStringLiteral("/device/capabilities/");
         const QVector<quint64> rel = readCaps(base + QStringLiteral("rel"));
@@ -64,12 +67,18 @@ static PointerDev findPointer()
         PointerDev d; d.path = QStringLiteral("/dev/input/") + name;
         const bool hasRel = capBit(rel, REL_X) && capBit(rel, REL_Y);
         const bool hasAbs = capBit(abs, ABS_X) && capBit(abs, ABS_Y);
-        if (hasRel) { mouse = d; mouse.absolute = false; break; }
+        const bool hasLeft = capBit(key, BTN_LEFT);
+        if (hasAbs && hasLeft && tablet.path.isEmpty()) {
+            tablet = d; tablet.absolute = true;
+        }
+        if (hasRel && mouse.path.isEmpty()) { mouse = d; mouse.absolute = false; }
         if (hasAbs && !key.isEmpty() && fallback.path.isEmpty()) {
             fallback = d; fallback.absolute = true;
         }
     }
-    return mouse.path.isEmpty() ? fallback : mouse;
+    if (!tablet.path.isEmpty()) return tablet;
+    if (!mouse.path.isEmpty()) return mouse;
+    return fallback;
 }
 
 class PointerCursor : public QWidget
