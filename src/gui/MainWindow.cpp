@@ -284,16 +284,7 @@ QWidget *MainWindow::buildWimPage()
                            QStringLiteral("把已展开镜像的 SYSTEM\\Setup 改成安装完成，跳过 specialize\n"
                                           "（封装版 ESD/WIM 在新硬件上常死在 Sysprep_Specialize_Bcd 0xC000000F）"));
     skipBtn->setObjectName(QStringLiteral("wimSkipSetup"));
-    auto *provBtn = actBtn(QStringLiteral("预置账户"),
-                           QStringLiteral("给已展开的封装镜像预置首次启动账户：\n"
-                                          "Windows 第一次启动时由 winlogon 以 SYSTEM 建本地管理员并重启，\n"
-                                          "第二次启动直接停在登录界面用该账户进桌面（跳过会失败的 specialize）"));
-    provBtn->setObjectName(QStringLiteral("wimProvision"));
-    auto *admBtn = actBtn(QStringLiteral("启用管理员"),
-                          QStringLiteral("离线启用内置 Administrator（可设空密码），\n"
-                                         "配合“标记安装完成”用于封装/精简镜像，首次启动就能登录桌面"));
-    admBtn->setObjectName(QStringLiteral("wimSamAdmin"));
-    auto *appRow = new QHBoxLayout; appRow->addStretch(); appRow->addWidget(admBtn); appRow->addWidget(provBtn); appRow->addWidget(skipBtn); appRow->addWidget(app);
+    auto *appRow = new QHBoxLayout; appRow->addStretch(); appRow->addWidget(skipBtn); appRow->addWidget(app);
     fa->addRow(appRow);
     gApp->layout()->addLayout(fa);
 
@@ -337,33 +328,6 @@ QWidget *MainWindow::buildWimPage()
             QTextStream ts(&f); ts << "[ExclusionList]\n" << ex->toPlainText() << "\n[ExclusionException]\n"; f.close();
         }
         async(log, [=]() { return bk::wimCapture(s, w, cfg, [log](const QString &m) { post(log, m); }); }, bar, cap);
-    });
-    connect(admBtn, &QPushButton::clicked, page, [=]() {
-        const QString d = dest->text().trimmed();
-        if (!QFile::exists(d + QStringLiteral("/Windows/System32/config/SAM")))
-            { post(log, QStringLiteral("找不到离线 SAM（先把镜像还原到目标目录）")); return; }
-        bool ok = false;
-        const QString pass = QInputDialog::getText(page, QStringLiteral("启用内置管理员"),
-                                                   QStringLiteral("新密码（留空＝空密码）："),
-                                                   QLineEdit::Normal, QString(), &ok);
-        if (!ok) return;
-        post(log, bk::samEnableBuiltinAdmin(d, pass));
-    });
-    connect(provBtn, &QPushButton::clicked, page, [=]() {
-        const QString d = dest->text().trimmed();
-        if (!QFile::exists(d + QStringLiteral("/Windows/System32/config/SYSTEM")))
-            { post(log, QStringLiteral("找不到离线 SYSTEM（先把镜像还原到目标目录）")); return; }
-        bool ok = false;
-        const QString user = QInputDialog::getText(page, QStringLiteral("预置账户"), QStringLiteral("用户名："),
-                                                   QLineEdit::Normal, QStringLiteral("lbpe"), &ok);
-        if (!ok || user.trimmed().isEmpty()) return;
-        const QString pass = QInputDialog::getText(page, QStringLiteral("预置账户"), QStringLiteral("密码："),
-                                                   QLineEdit::Normal, QStringLiteral("lbpe123"), &ok);
-        if (!ok) return;
-        if (!confirm(page, QStringLiteral("预置首次启动账户"),
-                     QStringLiteral("将写入 %1：首次启动由 SYSTEM 建账户 %2，然后自动重启进登录界面。\n"
-                                    "（这条路径跳过 specialize，适合封装/精简镜像）继续？").arg(d, user))) return;
-        post(log, bk::provisionFirstBootAccount(d, user, pass));
     });
     connect(skipBtn, &QPushButton::clicked, page, [=]() {
         const QString d = dest->text().trimmed();
